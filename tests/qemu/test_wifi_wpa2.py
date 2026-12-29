@@ -230,6 +230,7 @@ class VirtualWpa2Ap:
         self.enc_rx_frames = 0
         self.enc_tx_frames = 0
         self.unenc_rejected = 0
+        self.dns_queries = 0
         # Minimal TCP state for single HTTP GET
         self.tcp_client_port = 0
         self.tcp_seq = 0x10000000
@@ -301,10 +302,12 @@ class VirtualWpa2Ap:
         dst_ip = payload[16:20]
         l4 = payload[ihl:]
 
-        if proto == 17 and len(l4) >= 8:  # UDP (DHCP)
+        if proto == 17 and len(l4) >= 8:  # UDP (DHCP / DNS)
             sport, dport = struct.unpack("!HH", l4[:4])
             if sport == 68 and dport == 67:
                 self.handle_dhcp(l4[8:])
+            elif dst_ip == AP_IP and dport == 53 and len(l4) >= 20:
+                self.handle_dns(src_ip, sport, l4[8:])
         elif proto == 1 and dst_ip == AP_IP and len(l4) >= 8 and l4[0] == 8:  # ICMP Echo
             rep = bytearray(l4)
             rep[0] = 0
@@ -380,6 +383,43 @@ class VirtualWpa2Ap:
         pkt[240 : 240 + len(opts)] = opts
         udp = struct.pack("!HHHH", 67, 68, 8 + len(pkt), 0) + bytes(pkt)
         self.send_ipv4(17, b"\xff\xff\xff\xff", STA_MAC, udp)
+
+    def handle_dns(self, src_ip: bytes, sport: int, query: bytes):
+        if len(query) < 17:
+            return
+        txid, flags, qdcount = struct.unpack("!HHH", query[:6])
+        if (flags & 0x8000) != 0 or qdcount < 1:
+            return
+        idx = 12
+        labels = []
+        while idx < len(query):
+            llen = query[idx]
+            idx += 1
+            if llen == 0:
+                break
+            if idx + llen > len(query):
+                return
+            labels.append(query[idx : idx + llen].decode("ascii", errors="ignore").lower())
+            idx += llen
+        if idx + 4 > len(query):
+            return
+        qtype, qclass = struct.unpack("!HH", query[idx : idx + 4])
+        question = query[12 : idx + 4]
+        qname = ".".join(labels)
+        if qname == "payload.uefi.test" and qtype == 1 and qclass == 1:
+            self.dns_queries += 1
+            hdr = struct.pack("!HHHHHH", txid, 0x8180, 1, 1, 0, 0)
+            answer = struct.pack("!HHHIH", 0xC00C, 1, 1, 60, 4) + AP_IP
+            dns_resp = hdr + question + answer
+        else:
+            hdr = struct.pack("!HHHHHH", txid, 0x8183, 1, 0, 0, 0)  # NXDOMAIN
+            dns_resp = hdr + question
+        udp_len = 8 + len(dns_resp)
+        udp_hdr = struct.pack("!HHHH", 53, sport, udp_len, 0)
+        pseudo = AP_IP + src_ip + struct.pack("!BBH", 0, 17, udp_len)
+        cs = ip_checksum(pseudo + udp_hdr + dns_resp) or 0xFFFF
+        udp = struct.pack("!HHHH", 53, sport, udp_len, cs) + dns_resp
+        self.send_ipv4(17, src_ip, STA_MAC, udp)
 
     def handle_eapol(self, eapol: bytes):
         if len(eapol) < 99 or eapol[1] != 3 or eapol[4] != 2:
@@ -612,11 +652,14 @@ def main():
             print("=== QEMU SERIAL OUTPUT ===", flush=True)
             print(output, flush=True)
             print(
-                f"AP STATS: handshake_done={ap.handshake_done} enc_rx={ap.enc_rx_frames} "
-                f"enc_tx={ap.enc_tx_frames} unenc_rejected={ap.unenc_rejected}",
+                f"AP STATS: handshake_done={ap.handshake_done} dns_queries={ap.dns_queries} "
+                f"enc_rx={ap.enc_rx_frames} enc_tx={ap.enc_tx_frames} unenc_rejected={ap.unenc_rejected}",
                 flush=True,
             )
 
+            expected_dns = "dns_resolved host=payload.uefi.test ip=10.88.0.1"
+            if expected_dns not in output:
+                raise AssertionError(f"Missing DNS marker:\n  expected: {expected_dns}")
             expected_marker = (
                 f"UDRV_WIFI_PASS ssid=UEFI-Drivers-Lab bssid=02:72:7a:00:00:01 "
                 f"ip=10.88.0.15 icmp=3/3 tcp_bytes=32768 sha256={expected_sha256}"
@@ -624,9 +667,10 @@ def main():
             if expected_marker not in output:
                 raise AssertionError(f"Missing pass marker:\n  expected: {expected_marker}")
             assert ap.handshake_done, "WPA2 handshake did not complete on AP"
+            assert ap.dns_queries >= 1, "Expected >= 1 encrypted DNS query on AP"
             assert ap.enc_rx_frames >= 20 and ap.enc_tx_frames >= 35, "Expected real encrypted traffic"
             assert ap.unenc_rejected == 0, f"Unexpected unencrypted frames: {ap.unenc_rejected}"
-            print("PASS: Full 802.11i WPA2-PSK + AES-CCMP + DHCP/ICMP/TCP passed inside UEFI!", flush=True)
+            print("PASS: Full 802.11i WPA2-PSK + AES-CCMP + DHCP/DNS/ICMP/TCP passed inside UEFI!", flush=True)
     finally:
         ap.stop_event.set()
         ap_sock.close()

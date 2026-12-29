@@ -22,7 +22,17 @@ static const char *run_demo(EFI_HANDLE img, EFI_BOOT_SERVICES *bs)
 {
     log_line("UDRV_E1000_START");
 
-    if (udrv_count_snp(bs) != 0) {
+    size_t snp_count = udrv_count_snp(bs);
+    if (snp_count != 0) {
+        log_str("disconnecting_firmware_snp_handles count=");
+        log_u64(snp_count);
+        log_str("\n");
+        snp_count = udrv_disconnect_snp_on_pci_net(bs, img);
+        log_str("snp_handles_after_disconnect=");
+        log_u64(snp_count);
+        log_str("\n");
+    }
+    if (snp_count != 0) {
         return "expected 0 OVMF SNP handles";
     }
 
@@ -39,6 +49,50 @@ static const char *run_demo(EFI_HANDLE img, EFI_BOOT_SERVICES *bs)
     log_u64(udrv_len);
     log_str("\n");
 
+    /* Load-only + -ENODEV verification mode (for non-QEMU real-hardware drivers). */
+    uint8_t *loadonly_buf = NULL;
+    size_t loadonly_len = 0;
+    if (read_esp_file(bs, img, (const CHAR16 *)L"\\EFI\\UEFIDRV\\LOADONLY",
+                      &loadonly_buf, &loadonly_len) == 0) {
+        if (loadonly_buf) {
+            bs->FreePool(loadonly_buf);
+        }
+        struct udrv_module *mod = udrv_module_load(bs, udrv_buf, udrv_len,
+                                                   udrv_com1_logger, NULL,
+                                                   NULL, NULL);
+        bs->FreePool(udrv_buf);
+        if (!mod) {
+            return "udrv_module_load failed";
+        }
+        uint32_t drivers = udrv_module_driver_count(mod);
+        int is_wifi = udrv_module_is_wifi(mod);
+        if (drivers == 0u) {
+            udrv_module_shutdown(mod);
+            return "expected driver_count >= 1";
+        }
+        struct udrv_pci_dev non_match;
+        if (udrv_pci_find(bs, img, 0x8086u, 0x100eu, &non_match, 1) != 1u) {
+            udrv_module_shutdown(mod);
+            return "expected QEMU 8086:100e PCI device";
+        }
+        int32_t probe_rc = udrv_module_try_probe(mod, &non_match);
+        if (probe_rc != -19) {
+            udrv_module_shutdown(mod);
+            return "expected -ENODEV (-19) for non-matching PCI device";
+        }
+        udrv_module_shutdown(mod);
+        log_str("UDRV_ETH_LOAD_PASS bytes=");
+        log_u64(udrv_len);
+        log_str(" drivers=");
+        log_u64(drivers);
+        log_str(" is_wifi=");
+        log_u64((uint64_t)is_wifi);
+        log_str(" non_match_rc=");
+        log_i64(probe_rc);
+        log_str("\n");
+        return NULL;
+    }
+
     size_t num_devs = udrv_pci_find(bs, img, UDRV_PCI_ANY_ID, UDRV_PCI_ANY_ID,
                                     g_pci_devs, 64);
     if (num_devs == 0) {
@@ -46,8 +100,19 @@ static const char *run_demo(EFI_HANDLE img, EFI_BOOT_SERVICES *bs)
         return "no PCI devices found";
     }
 
+    /* Prefer PCI network controllers (class 0x02) first, falling back to all PCI devices. */
+    struct udrv_pci_dev net_devs[64];
+    size_t num_net = 0;
+    for (size_t i = 0; i < num_devs; ++i) {
+        if ((g_pci_devs[i].class_rev >> 24) == 0x02u) {
+            net_devs[num_net++] = g_pci_devs[i];
+        }
+    }
+    const struct udrv_pci_dev *probe_list = (num_net > 0) ? net_devs : g_pci_devs;
+    size_t probe_count = (num_net > 0) ? num_net : num_devs;
+
     struct udrv_net *dev = udrv_net_open(bs, udrv_buf, udrv_len,
-                                         g_pci_devs, num_devs,
+                                         probe_list, probe_count,
                                          udrv_com1_logger, NULL);
     bs->FreePool(udrv_buf);
     if (!dev) {

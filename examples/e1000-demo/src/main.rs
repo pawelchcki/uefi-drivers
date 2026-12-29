@@ -8,9 +8,9 @@ use core::{fmt::Write as _, net::Ipv4Addr, time::Duration};
 use sha2::{Digest, Sha256};
 use smoltcp::{
     iface::{Config, Interface, SocketSet},
-    socket::{dhcpv4, icmp, tcp},
+    socket::{dhcpv4, dns, icmp, tcp},
     time::Instant,
-    wire::{EthernetAddress, Icmpv4Packet, Icmpv4Repr, IpAddress, IpCidr, Ipv4Cidr},
+    wire::{DnsQueryType, EthernetAddress, Icmpv4Packet, Icmpv4Repr, IpAddress, IpCidr, Ipv4Cidr},
 };
 use uefi::{
     CStr16, Status, boot,
@@ -188,6 +188,7 @@ fn run_demo() -> Result<(), &'static str> {
     let dhcp_handle = sockets.add(dhcpv4::Socket::new());
     let mut ip_cidr: Option<Ipv4Cidr> = None;
     let mut router: Option<Ipv4Addr> = None;
+    let mut dns_server: Option<Ipv4Addr> = None;
     let dhcp_deadline = dev.now_ms() + 18_000;
     while dev.now_ms() < dhcp_deadline {
         let _ = iface.poll(Instant::from_millis(dev.now_ms()), &mut dev, &mut sockets);
@@ -196,6 +197,7 @@ fn run_demo() -> Result<(), &'static str> {
         {
             ip_cidr = Some(c.address);
             router = c.router;
+            dns_server = c.dns_servers.first().copied();
             break;
         }
         boot::stall(Duration::from_millis(5));
@@ -205,12 +207,48 @@ fn run_demo() -> Result<(), &'static str> {
     let ip_cidr = ip_cidr.ok_or("DHCPv4 timeout")?;
     let ip = ip_cidr.address();
     let gw = router.unwrap_or(GATEWAY_IP);
+    let dns_ip = dns_server.unwrap_or(Ipv4Addr::new(10, 0, 2, 3));
     iface.update_ip_addrs(|addrs| {
         addrs.clear();
         let _ = addrs.push(IpCidr::Ipv4(ip_cidr));
     });
     let _ = iface.routes_mut().add_default_ipv4_route(gw);
-    log_line(&format!("dhcp_bound ip={ip_cidr} gw={gw}"));
+    log_line(&format!("dhcp_bound ip={ip_cidr} gw={gw} dns={dns_ip}"));
+
+    // 1b. DNS A-record resolution of "localhost" via smoltcp::socket::dns
+    let dns_servers = [IpAddress::Ipv4(dns_ip)];
+    let dns_handle = sockets.add(dns::Socket::new(&dns_servers, vec![]));
+    let query = sockets
+        .get_mut::<dns::Socket>(dns_handle)
+        .start_query(iface.context(), "localhost", DnsQueryType::A)
+        .map_err(|_| "smoltcp DNS start_query failed")?;
+    let mut resolved_ip: Option<Ipv4Addr> = None;
+    let dns_deadline = dev.now_ms() + 5_000;
+    while dev.now_ms() < dns_deadline {
+        let _ = iface.poll(Instant::from_millis(dev.now_ms()), &mut dev, &mut sockets);
+        match sockets
+            .get_mut::<dns::Socket>(dns_handle)
+            .get_query_result(query)
+        {
+            Ok(addrs) => {
+                if let Some(IpAddress::Ipv4(a)) = addrs.first().copied() {
+                    resolved_ip = Some(a);
+                }
+                break;
+            }
+            Err(dns::GetQueryResultError::Pending) => {}
+            Err(dns::GetQueryResultError::Failed) => {
+                return Err("smoltcp DNS query localhost failed");
+            }
+        }
+        boot::stall(Duration::from_millis(2));
+    }
+    sockets.remove(dns_handle);
+    let resolved_ip = resolved_ip.ok_or("smoltcp DNS query localhost timeout")?;
+    if resolved_ip != Ipv4Addr::new(127, 0, 0, 1) {
+        return Err("smoltcp DNS resolved localhost to unexpected IP");
+    }
+    log_line(&format!("dns_resolved host=localhost ip={resolved_ip}"));
 
     // 2. 3x ICMPv4 Echo to gateway
     let icmp_rx = icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 8], vec![0u8; 1024]);

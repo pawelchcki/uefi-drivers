@@ -12,6 +12,26 @@
     "include/net/ieee80211_radiotap.h",
     "include/uapi/linux/nl80211.h"
   ],
+  "upstream_virtio_linux_headers": [
+    "include/linux/virtio.h",
+    "include/linux/virtio_anchor.h",
+    "include/linux/virtio_byteorder.h",
+    "include/linux/virtio_config.h",
+    "include/linux/virtio_features.h",
+    "include/linux/virtio_net.h",
+    "include/linux/virtio_pci_admin.h",
+    "include/linux/virtio_pci_legacy.h",
+    "include/linux/virtio_pci_modern.h",
+    "include/linux/virtio_ring.h"
+  ],
+  "upstream_virtio_uapi_headers": [
+    "include/uapi/linux/virtio_config.h",
+    "include/uapi/linux/virtio_ids.h",
+    "include/uapi/linux/virtio_net.h",
+    "include/uapi/linux/virtio_pci.h",
+    "include/uapi/linux/virtio_ring.h",
+    "include/uapi/linux/virtio_types.h"
+  ],
   "core_sources": [
     "src/dde_core.c",
     "src/dde_fiber.S"
@@ -40,6 +60,267 @@
         "drivers/net/ethernet/intel/e1000/e1000_hw.c",
         "drivers/net/ethernet/intel/e1000/e1000_main.c",
         "drivers/net/ethernet/intel/e1000/e1000_param.c"
+      ]
+    },
+    {
+      "name": "e1000e",
+      "category": "ethernet",
+      "is_wifi": false,
+      "description": "Intel PRO/1000 PCIe Gigabit Ethernet (82571/82574L/ICH/I219)",
+      "pci_ids": "8086:10d3, 8086:105e, 8086:153a (+100 IDs)",
+      "license": "GPL-2.0",
+      "qemu_device": "e1000e",
+      "include_dirs": [
+        "drivers/net/ethernet/intel/e1000e"
+      ],
+      "extra_cflags": [],
+      "stubs": [
+        "src/dde_e1000e_glue.c"
+      ],
+      "linux_sources": [
+        "drivers/net/ethernet/intel/e1000e/82571.c",
+        "drivers/net/ethernet/intel/e1000e/ich8lan.c",
+        "drivers/net/ethernet/intel/e1000e/80003es2lan.c",
+        "drivers/net/ethernet/intel/e1000e/mac.c",
+        "drivers/net/ethernet/intel/e1000e/manage.c",
+        "drivers/net/ethernet/intel/e1000e/nvm.c",
+        "drivers/net/ethernet/intel/e1000e/phy.c",
+        "drivers/net/ethernet/intel/e1000e/param.c",
+        "drivers/net/ethernet/intel/e1000e/netdev.c"
+      ]
+    },
+    {
+      "name": "igb",
+      "category": "ethernet",
+      "is_wifi": false,
+      "description": "Intel Gigabit Ethernet (82576/I210/I211/I350)",
+      "pci_ids": "8086:10c9, 8086:1521, 8086:1533, 8086:1539",
+      "license": "GPL-2.0",
+      "qemu_device": "igb",
+      "include_dirs": [
+        "drivers/net/ethernet/intel/igb"
+      ],
+      "extra_cflags": [],
+      "stubs": [
+        "src/dde_igb_glue.c"
+      ],
+      "linux_sources": [
+        "drivers/net/ethernet/intel/igb/igb_main.c",
+        "drivers/net/ethernet/intel/igb/e1000_82575.c",
+        "drivers/net/ethernet/intel/igb/e1000_mac.c",
+        "drivers/net/ethernet/intel/igb/e1000_nvm.c",
+        "drivers/net/ethernet/intel/igb/e1000_phy.c",
+        "drivers/net/ethernet/intel/igb/e1000_mbx.c",
+        "drivers/net/ethernet/intel/igb/e1000_i210.c"
+      ]
+    },
+    {
+      "name": "8139cp",
+      "category": "ethernet",
+      "is_wifi": false,
+      "description": "Realtek RTL-8139C+ 10/100 Fast Ethernet",
+      "pci_ids": "10ec:8139, 0357:000a",
+      "license": "GPL-2.0",
+      "qemu_device": "rtl8139",
+      "include_dirs": [
+        "drivers/net/ethernet/realtek"
+      ],
+      "extra_cflags": [],
+      "stubs": [],
+      "linux_sources": [
+        "drivers/net/ethernet/realtek/8139cp.c"
+      ]
+    },
+    {
+      "name": "pcnet32",
+      "category": "ethernet",
+      "is_wifi": false,
+      "description": "AMD PCnet32 / PCnetPCI II 10/100 Ethernet",
+      "pci_ids": "1022:2000, 1022:2001, 1023:2000",
+      "license": "GPL-2.0",
+      "qemu_device": "pcnet",
+      "include_dirs": [
+        "drivers/net/ethernet/amd"
+      ],
+      "extra_cflags": [],
+      "stubs": [],
+      "linux_sources": [
+        "drivers/net/ethernet/amd/pcnet32.c"
+      ]
+    },
+    {
+      "name": "ne2k_pci",
+      "category": "ethernet",
+      "is_wifi": false,
+      "description": "Realtek RTL-8029 / NE2000 PCI Ethernet",
+      "pci_ids": "10ec:8029, 1050:0940 (+9 IDs)",
+      "license": "GPL-2.0",
+      "qemu_device": "ne2k_pci",
+      "include_dirs": [
+        "drivers/net/ethernet/8390"
+      ],
+      "extra_cflags": [],
+      "stubs": [],
+      "linux_sources": [
+        "drivers/net/ethernet/8390/8390.c",
+        "drivers/net/ethernet/8390/ne2k-pci.c"
+      ]
+    },
+    {
+      "name": "vmxnet3",
+      "category": "ethernet",
+      "is_wifi": false,
+      "description": "VMware VMXNET3 Paravirtualized 10GbE NIC",
+      "pci_ids": "15ad:07b0",
+      "license": "GPL-2.0",
+      "qemu_device": "vmxnet3",
+      "include_dirs": [
+        "drivers/net/vmxnet3"
+      ],
+      "extra_cflags": [],
+      "stubs": [
+        "src/dde_vmxnet3_glue.c"
+      ],
+      "linux_sources": [
+        "drivers/net/vmxnet3/vmxnet3_drv.c"
+      ]
+    },
+    {
+      "name": "virtio_net",
+      "category": "ethernet",
+      "is_wifi": false,
+      "description": "VirtIO 1.0 Modern PCI Network Device (virtio_pci + virtio_ring + virtio_net)",
+      "pci_ids": "1af4:1000, 1af4:1041",
+      "license": "GPL-2.0",
+      "qemu_device": "virtio-net-pci",
+      "include_dirs": [
+        "drivers/virtio"
+      ],
+      "extra_cflags": [],
+      "stubs": [
+        "src/dde_virtio_bus.c"
+      ],
+      "linux_sources": [
+        "drivers/virtio/virtio_ring.c",
+        "drivers/virtio/virtio_pci_modern_dev.c",
+        "drivers/virtio/virtio_pci_modern.c",
+        "drivers/virtio/virtio_pci_common.c",
+        "drivers/net/virtio_net.c"
+      ]
+    },
+    {
+      "name": "r8169",
+      "category": "ethernet",
+      "is_wifi": false,
+      "description": "Realtek RTL8168/8169/8111/8125/8126 1G/2.5G/5G PCIe Ethernet",
+      "pci_ids": "10ec:8168, 10ec:8169, 10ec:8125, 10ec:8126 (+12 IDs)",
+      "license": "GPL-2.0",
+      "qemu_device": null,
+      "include_dirs": [
+        "drivers/net/ethernet/realtek"
+      ],
+      "extra_cflags": [],
+      "stubs": [],
+      "linux_sources": [
+        "drivers/net/ethernet/realtek/r8169_main.c",
+        "drivers/net/ethernet/realtek/r8169_firmware.c",
+        "drivers/net/ethernet/realtek/r8169_phy_config.c"
+      ]
+    },
+    {
+      "name": "igc",
+      "category": "ethernet",
+      "is_wifi": false,
+      "description": "Intel I225/I226 2.5G PCIe Ethernet",
+      "pci_ids": "8086:15f2, 8086:15f3, 8086:125b, 8086:125c (+10 IDs)",
+      "license": "GPL-2.0",
+      "qemu_device": null,
+      "include_dirs": [
+        "drivers/net/ethernet/intel/igc"
+      ],
+      "extra_cflags": [],
+      "stubs": [
+        "src/dde_igc_glue.c"
+      ],
+      "linux_sources": [
+        "drivers/net/ethernet/intel/igc/igc_main.c",
+        "drivers/net/ethernet/intel/igc/igc_mac.c",
+        "drivers/net/ethernet/intel/igc/igc_i225.c",
+        "drivers/net/ethernet/intel/igc/igc_base.c",
+        "drivers/net/ethernet/intel/igc/igc_nvm.c",
+        "drivers/net/ethernet/intel/igc/igc_phy.c"
+      ]
+    },
+    {
+      "name": "forcedeth",
+      "category": "ethernet",
+      "is_wifi": false,
+      "description": "NVIDIA nForce Gigabit Ethernet",
+      "pci_ids": "10de:0057, 10de:0373, 10de:0ab0 (+40 IDs)",
+      "license": "GPL-2.0",
+      "qemu_device": null,
+      "include_dirs": [
+        "drivers/net/ethernet/nvidia"
+      ],
+      "extra_cflags": [],
+      "stubs": [],
+      "linux_sources": [
+        "drivers/net/ethernet/nvidia/forcedeth.c"
+      ]
+    },
+    {
+      "name": "sky2",
+      "category": "ethernet",
+      "is_wifi": false,
+      "description": "Marvell Yukon 2 Gigabit Ethernet",
+      "pci_ids": "11ab:4354, 11ab:4362, 11ab:4364 (+30 IDs)",
+      "license": "GPL-2.0",
+      "qemu_device": null,
+      "include_dirs": [
+        "drivers/net/ethernet/marvell"
+      ],
+      "extra_cflags": [],
+      "stubs": [],
+      "linux_sources": [
+        "drivers/net/ethernet/marvell/sky2.c"
+      ]
+    },
+    {
+      "name": "alx",
+      "category": "ethernet",
+      "is_wifi": false,
+      "description": "Qualcomm Atheros AR816x/AR817x/Killer E2200 Gigabit Ethernet",
+      "pci_ids": "1969:1091, 1969:10a1, 1969:e091, 1969:e0a1",
+      "license": "GPL-2.0",
+      "qemu_device": null,
+      "include_dirs": [
+        "drivers/net/ethernet/atheros/alx"
+      ],
+      "extra_cflags": [],
+      "stubs": [],
+      "linux_sources": [
+        "drivers/net/ethernet/atheros/alx/main.c",
+        "drivers/net/ethernet/atheros/alx/hw.c",
+        "drivers/net/ethernet/atheros/alx/ethtool.c"
+      ]
+    },
+    {
+      "name": "atl1c",
+      "category": "ethernet",
+      "is_wifi": false,
+      "description": "Qualcomm Atheros AR813x/AR815x Fast/Gigabit Ethernet",
+      "pci_ids": "1969:1062, 1969:1063, 1969:1073, 1969:1083",
+      "license": "GPL-2.0",
+      "qemu_device": null,
+      "include_dirs": [
+        "drivers/net/ethernet/atheros/atl1c"
+      ],
+      "extra_cflags": [],
+      "stubs": [],
+      "linux_sources": [
+        "drivers/net/ethernet/atheros/atl1c/atl1c_main.c",
+        "drivers/net/ethernet/atheros/atl1c/atl1c_hw.c",
+        "drivers/net/ethernet/atheros/atl1c/atl1c_ethtool.c"
       ]
     },
     {

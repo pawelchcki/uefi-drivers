@@ -141,6 +141,9 @@ def main():
                     )
                 print(f"PASS: {udrv_bin.name} loaded & verified -ENODEV inside UEFI!", flush=True)
             else:
+                expected_dns = "dns_resolved host=localhost ip=127.0.0.1"
+                if expected_dns not in output:
+                    raise AssertionError(f"Missing DNS marker:\n  expected: {expected_dns}")
                 expected = f"UDRV_E1000_PASS mac={args.mac.lower()} ip=10.0.2.15 icmp=3/3 tcp_bytes=65536 sha256={expected_sha256}"
                 if expected not in output:
                     raise AssertionError(f"Missing pass marker:\n  expected: {expected}")

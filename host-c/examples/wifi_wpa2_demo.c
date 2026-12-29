@@ -115,12 +115,31 @@ static const char *run_demo(EFI_HANDLE img, EFI_BOOT_SERVICES *bs)
     if (ap_ip == 0) {
         ap_ip = UDRV_IP4(10, 88, 0, 1);
     }
+    uint32_t dns_ip = udrv_lwip_dns_ip(&g_net);
+    if (dns_ip == 0) {
+        dns_ip = ap_ip;
+        udrv_lwip_set_dns(dns_ip);
+    }
+
+    /* 3b. lwIP DNS A-record lookup over AES-CCMP encrypted Wi-Fi */
+    uint32_t target_ip = 0;
+    if (udrv_lwip_dns_resolve(&g_net, "payload.uefi.test", &target_ip, 5000ULL) != 0) {
+        udrv_net_close(dev);
+        return "lwIP DNS resolve payload.uefi.test over Wi-Fi failed";
+    }
+    if (target_ip != ap_ip) {
+        udrv_net_close(dev);
+        return "lwIP DNS resolved payload.uefi.test to unexpected IP";
+    }
+    log_str("dns_resolved host=payload.uefi.test ip=");
+    log_ip(target_ip);
+    log_str("\n");
 
     /* 4. 3x lwIP ICMPv4 Echo over AES-CCMP */
     static const uint8_t ping_data[] = "uefi-drivers-lwip-wpa2";
     uint32_t icmp_ok = 0;
     for (uint16_t seq = 1; seq <= 3; ++seq) {
-        if (udrv_lwip_icmp_ping(&g_net, ap_ip, 0x8021u, seq,
+        if (udrv_lwip_icmp_ping(&g_net, target_ip, 0x8021u, seq,
                                 ping_data, sizeof(ping_data) - 1u, 3000ULL) != 0) {
             udrv_net_close(dev);
             return "lwIP ICMP over encrypted Wi-Fi timeout";
@@ -138,8 +157,8 @@ static const char *run_demo(EFI_HANDLE img, EFI_BOOT_SERVICES *bs)
     uint8_t *resp_buf = (uint8_t *)resp_mem;
     size_t resp_len = 0;
 
-    int hrc = udrv_lwip_http_get(&g_net, ap_ip, 8080u,
-                                 "10.88.0.1", "/wifi-payload",
+    int hrc = udrv_lwip_http_get(&g_net, target_ip, 8080u,
+                                 "payload.uefi.test", "/wifi-payload",
                                  resp_buf, resp_cap, &resp_len, 15000ULL);
     if (hrc != 0) {
         bs->FreePool(resp_mem);

@@ -14,22 +14,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install toolchain & QEMU/OVMF
+      - name: Install toolchain, CMake & QEMU/OVMF
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc clang lld binutils make qemu-system-x86 ovmf curl xz-utils python3
+          sudo apt-get install -y cmake gcc clang lld binutils make qemu-system-x86 ovmf curl xz-utils python3
 
       - name: Install Rust UEFI target
         run: rustup target add x86_64-unknown-uefi
-
-      - name: Run C WPA2/AES-CCMP unit test vectors
-        run: make test-wpa2
-
-      - name: Build Rust UEFI host & demo binaries
-        run: |
-          cargo check --target x86_64-unknown-uefi -p uefi-drivers
-          cargo check --target x86_64-unknown-uefi -p uefi-drivers --no-default-features
-          cargo build --release --target x86_64-unknown-uefi --workspace
 
       - name: Cache upstream Linux ${{ env.LINUX_VERSION }} source
         uses: actions/cache@v4
@@ -44,7 +35,14 @@ jobs:
           curl -fsSL "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${LINUX_VERSION}.tar.xz" \
             | tar -xJ -C /tmp
 
-      - name: Build all drivers with GCC & audit 100% pure R_X86_64_RELATIVE
+      - name: Build pure-C UEFI host (lwIP 2.2.1) & thin Rust UEFI examples (smoltcp) via CMake
+        run: |
+          cmake -S . -B build \
+            -DUEFI_DRIVERS_LINUX_SRC=/tmp/linux-${LINUX_VERSION} \
+            -DUEFI_DRIVERS_QEMU_ACCEL=tcg
+          cmake --build build -j"$(nproc)"
+
+      - name: Build & audit all 36 drivers with GCC (100% pure R_X86_64_RELATIVE)
         run: |
           python3 scripts/build_drivers.py \
             --linux-src /tmp/linux-${LINUX_VERSION} \
@@ -54,7 +52,7 @@ jobs:
             --scan-linux-tree \
             --report sdk/build-gcc/matrix-gcc.md
 
-      - name: Build all drivers with Clang & audit 100% pure R_X86_64_RELATIVE
+      - name: Build & audit all 36 drivers with Clang (100% pure R_X86_64_RELATIVE)
         run: |
           python3 scripts/build_drivers.py \
             --linux-src /tmp/linux-${LINUX_VERSION} \
@@ -63,19 +61,13 @@ jobs:
             --all \
             --report sdk/build-clang/matrix-clang.md
 
-      - name: Run QEMU OVMF end-to-end tests (Ethernet e1000 & WPA2-PSK sim80211)
-        run: |
-          QEMU_ACCEL=tcg python3 tests/qemu/test_e1000.py \
-            target/x86_64-unknown-uefi/release/e1000-demo.efi \
-            sdk/build-gcc/e1000.udrv
-          QEMU_ACCEL=tcg python3 tests/qemu/test_wifi_wpa2.py \
-            target/x86_64-unknown-uefi/release/wifi-wpa2-demo.efi \
-            sdk/build-gcc/sim80211.udrv
+      - name: Run full symmetric CTest suite (C lwIP + Rust smoltcp across all 36 drivers)
+        run: ctest --test-dir build -j2 --output-on-failure
 
-      - name: Load-test every compiled Wi-Fi .udrv in QEMU OVMF
+      - name: Generate QEMU Wi-Fi load report (all 21 PCI Wi-Fi drivers via pure-C host)
         run: |
           QEMU_ACCEL=tcg python3 tests/qemu/test_wifi_load.py \
-            target/x86_64-unknown-uefi/release/mt7921e-load-demo.efi \
+            build/host-c/c-driver-load-demo.efi \
             --manifest sdk/drivers.json \
             --build-dir sdk/build-gcc \
             --jobs 2 \

@@ -217,3 +217,24 @@ size_t udrv_count_snp(EFI_BOOT_SERVICES *bs)
     }
     return (size_t)num_handles;
 }
+
+size_t udrv_disconnect_snp_on_pci_net(EFI_BOOT_SERVICES *bs, EFI_HANDLE image_handle)
+{
+    if (!bs) {
+        return 0;
+    }
+    void *mem = NULL;
+    if (EFI_ERROR(bs->AllocatePool(EfiBootServicesData,
+                                   64u * sizeof(struct udrv_pci_dev), &mem)) || !mem) {
+        return udrv_count_snp(bs);
+    }
+    struct udrv_pci_dev *devs = (struct udrv_pci_dev *)mem;
+    size_t n = udrv_pci_find(bs, image_handle, UDRV_PCI_ANY_ID, UDRV_PCI_ANY_ID, devs, 64);
+    for (size_t i = 0; i < n; ++i) {
+        if ((devs[i].class_rev >> 24) == 0x02u && devs[i].handle && bs->DisconnectController) {
+            (void)bs->DisconnectController(devs[i].handle, NULL, NULL);
+        }
+    }
+    bs->FreePool(mem);
+    return udrv_count_snp(bs);
+}

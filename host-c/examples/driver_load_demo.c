@@ -21,9 +21,12 @@ static const char *run_demo(EFI_HANDLE img, EFI_BOOT_SERVICES *bs)
 
     uint8_t *udrv_buf = NULL;
     size_t udrv_len = 0;
-    if (read_esp_file(bs, img, (const CHAR16 *)L"\\EFI\\UEFIDRV\\MT7921E.UDRV",
+    if (read_esp_file(bs, img, (const CHAR16 *)L"\\EFI\\UEFIDRV\\DRIVER.UDRV",
                       &udrv_buf, &udrv_len) != 0) {
-        return "failed to read MT7921E.UDRV";
+        if (read_esp_file(bs, img, (const CHAR16 *)L"\\EFI\\UEFIDRV\\MT7921E.UDRV",
+                          &udrv_buf, &udrv_len) != 0) {
+            return "failed to read DRIVER.UDRV or MT7921E.UDRV";
+        }
     }
     log_str("loaded_mt7921e_bytes=");
     log_u64(udrv_len);
@@ -39,9 +42,9 @@ static const char *run_demo(EFI_HANDLE img, EFI_BOOT_SERVICES *bs)
 
     uint32_t drivers = udrv_module_driver_count(mod);
     int is_wifi = udrv_module_is_wifi(mod);
-    if (drivers != 1u) {
+    if (drivers == 0u) {
         udrv_module_shutdown(mod);
-        return "expected driver_count == 1";
+        return "expected driver_count >= 1";
     }
     if (!is_wifi) {
         udrv_module_shutdown(mod);

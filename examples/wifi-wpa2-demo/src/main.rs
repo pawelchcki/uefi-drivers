@@ -8,9 +8,9 @@ use core::{fmt::Write as _, net::Ipv4Addr, time::Duration};
 use sha2::{Digest, Sha256};
 use smoltcp::{
     iface::{Config, Interface, SocketSet},
-    socket::{dhcpv4, icmp, tcp},
+    socket::{dhcpv4, dns, icmp, tcp},
     time::Instant,
-    wire::{EthernetAddress, Icmpv4Packet, Icmpv4Repr, IpAddress, IpCidr, Ipv4Cidr},
+    wire::{DnsQueryType, EthernetAddress, Icmpv4Packet, Icmpv4Repr, IpAddress, IpCidr, Ipv4Cidr},
 };
 use uefi::{
     CStr16, Status, boot,
@@ -134,6 +134,7 @@ fn run_demo() -> Result<(), &'static str> {
     let dhcp_handle = sockets.add(dhcpv4::Socket::new());
     let mut ip_cidr: Option<Ipv4Cidr> = None;
     let mut router: Option<Ipv4Addr> = None;
+    let mut dns_server: Option<Ipv4Addr> = None;
     let dhcp_deadline = dev.now_ms() + 18_000;
     while dev.now_ms() < dhcp_deadline {
         let _ = iface.poll(Instant::from_millis(dev.now_ms()), &mut dev, &mut sockets);
@@ -142,6 +143,7 @@ fn run_demo() -> Result<(), &'static str> {
         {
             ip_cidr = Some(c.address);
             router = c.router;
+            dns_server = c.dns_servers.first().copied();
             break;
         }
         boot::stall(Duration::from_millis(5));
@@ -151,11 +153,47 @@ fn run_demo() -> Result<(), &'static str> {
     let ip_cidr = ip_cidr.ok_or("DHCPv4 over Wi-Fi timeout")?;
     let ip = ip_cidr.address();
     let gw = router.unwrap_or(AP_IP);
+    let dns_ip = dns_server.unwrap_or(AP_IP);
     iface.update_ip_addrs(|addrs| {
         addrs.clear();
         let _ = addrs.push(IpCidr::Ipv4(ip_cidr));
     });
     let _ = iface.routes_mut().add_default_ipv4_route(gw);
+
+    // 3b. DNS A-record resolution of "payload.uefi.test" over AES-CCMP encrypted Wi-Fi
+    let dns_servers = [IpAddress::Ipv4(dns_ip)];
+    let dns_handle = sockets.add(dns::Socket::new(&dns_servers, vec![]));
+    let query = sockets
+        .get_mut::<dns::Socket>(dns_handle)
+        .start_query(iface.context(), "payload.uefi.test", DnsQueryType::A)
+        .map_err(|_| "smoltcp DNS start_query over Wi-Fi failed")?;
+    let mut target_ip: Option<Ipv4Addr> = None;
+    let dns_deadline = dev.now_ms() + 5_000;
+    while dev.now_ms() < dns_deadline {
+        let _ = iface.poll(Instant::from_millis(dev.now_ms()), &mut dev, &mut sockets);
+        match sockets
+            .get_mut::<dns::Socket>(dns_handle)
+            .get_query_result(query)
+        {
+            Ok(addrs) => {
+                if let Some(IpAddress::Ipv4(a)) = addrs.first().copied() {
+                    target_ip = Some(a);
+                }
+                break;
+            }
+            Err(dns::GetQueryResultError::Pending) => {}
+            Err(dns::GetQueryResultError::Failed) => {
+                return Err("smoltcp DNS query payload.uefi.test failed");
+            }
+        }
+        boot::stall(Duration::from_millis(2));
+    }
+    sockets.remove(dns_handle);
+    let target_ip = target_ip.ok_or("smoltcp DNS query payload.uefi.test timeout")?;
+    if target_ip != AP_IP {
+        return Err("smoltcp DNS resolved payload.uefi.test to unexpected IP");
+    }
+    log_line(&format!("dns_resolved host=payload.uefi.test ip={target_ip}"));
 
     // 4. 3x ICMPv4 Echo over AES-CCMP
     let icmp_rx = icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 8], vec![0u8; 1024]);
@@ -175,7 +213,7 @@ fn run_demo() -> Result<(), &'static str> {
         };
         let sock = sockets.get_mut::<icmp::Socket>(icmp_handle);
         let buf = sock
-            .send(repr.buffer_len(), IpAddress::Ipv4(AP_IP))
+            .send(repr.buffer_len(), IpAddress::Ipv4(target_ip))
             .map_err(|_| "icmp send failed")?;
         let mut pkt = Icmpv4Packet::new_unchecked(buf);
         repr.emit(&mut pkt, &smoltcp::phy::ChecksumCapabilities::default());
@@ -214,7 +252,7 @@ fn run_demo() -> Result<(), &'static str> {
         let sock = sockets.get_mut::<tcp::Socket>(tcp_handle);
         sock.connect(
             iface.context(),
-            (IpAddress::Ipv4(AP_IP), AP_HTTP_PORT),
+            (IpAddress::Ipv4(target_ip), AP_HTTP_PORT),
             49200,
         )
         .map_err(|_| "tcp connect failed")?;
@@ -227,7 +265,7 @@ fn run_demo() -> Result<(), &'static str> {
         let _ = iface.poll(Instant::from_millis(dev.now_ms()), &mut dev, &mut sockets);
         let sock = sockets.get_mut::<tcp::Socket>(tcp_handle);
         if !sent_req && sock.can_send() {
-            let req = b"GET /wifi-payload HTTP/1.0\r\nHost: 10.88.0.1\r\nConnection: close\r\n\r\n";
+            let req = b"GET /wifi-payload HTTP/1.0\r\nHost: payload.uefi.test\r\nConnection: close\r\n\r\n";
             let _ = sock.send_slice(req);
             sent_req = true;
         }

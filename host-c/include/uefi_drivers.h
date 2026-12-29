@@ -47,6 +47,7 @@ size_t udrv_pci_find(EFI_BOOT_SERVICES *bs, EFI_HANDLE image_handle,
                      uint16_t vendor, uint16_t device,
                      struct udrv_pci_dev *out_devs, size_t max_devs);
 size_t udrv_count_snp(EFI_BOOT_SERVICES *bs);
+size_t udrv_disconnect_snp_on_pci_net(EFI_BOOT_SERVICES *bs, EFI_HANDLE image_handle);
 
 /* Low-level module lifecycle */
 struct udrv_module *udrv_module_load(EFI_BOOT_SERVICES *bs,

@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+cmake_minimum_required(VERSION 3.20)
+
+# Native host unit test for WPA2-PSK (PBKDF2-HMAC-SHA1, PRF-384, RFC 3394 AES-KW, AES-CCMP-128)
+add_executable(dde_wpa2_test
+    src/dde_wpa2.c
+    tests/dde_wpa2_test.c
+)
+target_include_directories(dde_wpa2_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+target_compile_options(dde_wpa2_test PRIVATE
+    -std=gnu11 -O2 -Wall -Wextra
+)
+
+add_test(NAME wpa2_crypto_vectors COMMAND dde_wpa2_test)
+set_tests_properties(wpa2_crypto_vectors PROPERTIES LABELS "unit;crypto;wifi")
+
+# Build freestanding Linux .udrv modules via scripts/build_drivers.py
+set(UEFI_DRIVERS_UDRV_DIR "${CMAKE_CURRENT_BINARY_DIR}/udrv")
+set(UEFI_DRIVERS_UDRV_DIR "${UEFI_DRIVERS_UDRV_DIR}" PARENT_SCOPE)
+
+if(UEFI_DRIVERS_LINUX_SRC AND EXISTS "${UEFI_DRIVERS_LINUX_SRC}/drivers/net")
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+
+    set(_udrv_args
+        "${CMAKE_SOURCE_DIR}/scripts/build_drivers.py"
+        --manifest "${CMAKE_CURRENT_SOURCE_DIR}/drivers.json"
+        --linux-src "${UEFI_DRIVERS_LINUX_SRC}"
+        --out "${UEFI_DRIVERS_UDRV_DIR}"
+        --cc "${CMAKE_C_COMPILER}"
+        --report "${CMAKE_CURRENT_BINARY_DIR}/driver-matrix.md"
+    )
+    if(UEFI_DRIVERS_DRIVERS STREQUAL "all")
+        list(APPEND _udrv_args --all)
+    else()
+        list(APPEND _udrv_args --driver "${UEFI_DRIVERS_DRIVERS}")
+    endif()
+
+    set(_udrv_stamp "${UEFI_DRIVERS_UDRV_DIR}/.udrv_built.stamp")
+    file(GLOB_RECURSE _sdk_deps CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/*.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/*.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/*.S"
+        "${CMAKE_CURRENT_SOURCE_DIR}/drivers.json"
+        "${CMAKE_SOURCE_DIR}/abi/*.h"
+        "${CMAKE_SOURCE_DIR}/scripts/build_drivers.py"
+    )
+
+    add_custom_command(
+        OUTPUT "${_udrv_stamp}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${UEFI_DRIVERS_UDRV_DIR}"
+        COMMAND "${Python3_EXECUTABLE}" ${_udrv_args}
+        COMMAND "${CMAKE_COMMAND}" -E touch "${_udrv_stamp}"
+        DEPENDS ${_sdk_deps}
+        COMMENT "Building & auditing freestanding Linux .udrv modules (${UEFI_DRIVERS_DRIVERS})"
+        VERBATIM
+    )
+    add_custom_target(udrv_modules ALL DEPENDS "${_udrv_stamp}")
+else()
+    message(STATUS "UEFI_DRIVERS_LINUX_SRC not set; skipping .udrv driver module builds (set -DUEFI_DRIVERS_LINUX_SRC=/path/to/linux-6.18.x)")
+endif()

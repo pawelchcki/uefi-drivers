@@ -76,7 +76,7 @@ static uint64_t calibrate_tsc_per_us(EFI_BOOT_SERVICES *bs)
 
 /* ---- DdeHostOps callbacks (SysV AMD64 ABI, matching abi/uefi_drivers_abi.h) ---- */
 
-static void host_log(void *ctx, uint32_t level, const char *msg, size_t len)
+static void UDRV_SYSV_ABI host_log(void *ctx, uint32_t level, const char *msg, size_t len)
 {
     if (!ctx || !msg || len == 0) {
         return;
@@ -87,7 +87,7 @@ static void host_log(void *ctx, uint32_t level, const char *msg, size_t len)
     }
 }
 
-static void *host_alloc_pages(void *ctx, size_t num_pages)
+static void * UDRV_SYSV_ABI host_alloc_pages(void *ctx, size_t num_pages)
 {
     if (!ctx) {
         return NULL;
@@ -112,7 +112,7 @@ static void *host_alloc_pages(void *ctx, size_t num_pages)
     return ptr;
 }
 
-static void host_free_pages(void *ctx, void *ptr, size_t num_pages)
+static void UDRV_SYSV_ABI host_free_pages(void *ctx, void *ptr, size_t num_pages)
 {
     if (!ctx || !ptr) {
         return;
@@ -121,7 +121,7 @@ static void host_free_pages(void *ctx, void *ptr, size_t num_pages)
     st->bs->FreePages((EFI_PHYSICAL_ADDRESS)(uintptr_t)ptr, num_pages ? num_pages : 1u);
 }
 
-static void *host_alloc_pool(void *ctx, size_t size, size_t align)
+static void * UDRV_SYSV_ABI host_alloc_pool(void *ctx, size_t size, size_t align)
 {
     if (!ctx) {
         return NULL;
@@ -148,7 +148,7 @@ static void *host_alloc_pool(void *ctx, size_t size, size_t align)
     return (void *)user;
 }
 
-static void host_free_pool(void *ctx, void *ptr)
+static void UDRV_SYSV_ABI host_free_pool(void *ctx, void *ptr)
 {
     if (!ctx || !ptr) {
         return;
@@ -158,7 +158,7 @@ static void host_free_pool(void *ctx, void *ptr)
     st->bs->FreePool(raw);
 }
 
-static uint64_t host_time_us(void *ctx)
+static uint64_t UDRV_SYSV_ABI host_time_us(void *ctx)
 {
     if (!ctx) {
         return 0;
@@ -167,7 +167,7 @@ static uint64_t host_time_us(void *ctx)
     return (read_tsc() - st->tsc_start) / st->tsc_per_us;
 }
 
-static void host_stall_us(void *ctx, uint64_t us)
+static void UDRV_SYSV_ABI host_stall_us(void *ctx, uint64_t us)
 {
     if (!ctx) {
         return;
@@ -176,22 +176,22 @@ static void host_stall_us(void *ctx, uint64_t us)
     st->bs->Stall(us);
 }
 
-static uint32_t host_pci_read_cfg(void *pci_handle, uint32_t offset, uint32_t width)
+static uint32_t UDRV_SYSV_ABI host_pci_read_cfg(void *pci_handle, uint32_t offset, uint32_t width)
 {
     return udrv_pci_read_cfg((EFI_PCI_IO_PROTOCOL *)pci_handle, offset, width);
 }
 
-static void host_pci_write_cfg(void *pci_handle, uint32_t offset, uint32_t width, uint32_t val)
+static void UDRV_SYSV_ABI host_pci_write_cfg(void *pci_handle, uint32_t offset, uint32_t width, uint32_t val)
 {
     udrv_pci_write_cfg((EFI_PCI_IO_PROTOCOL *)pci_handle, offset, width, val);
 }
 
-static int32_t host_pci_enable(void *pci_handle)
+static int32_t UDRV_SYSV_ABI host_pci_enable(void *pci_handle)
 {
     return udrv_pci_enable_io_mem_bm((EFI_PCI_IO_PROTOCOL *)pci_handle);
 }
 
-static void host_rx_packet(void *ctx, const uint8_t *data, size_t len)
+static void UDRV_SYSV_ABI host_rx_packet(void *ctx, const uint8_t *data, size_t len)
 {
     if (!ctx || !data || len == 0 || len > UDRV_RX_MAX_FRAME) {
         return;
@@ -209,8 +209,8 @@ static void host_rx_packet(void *ctx, const uint8_t *data, size_t len)
     st->rx_count++;
 }
 
-static int32_t host_read_firmware(void *ctx, const char *name,
-                                  uint8_t **out_data, size_t *out_len)
+static int32_t UDRV_SYSV_ABI host_read_firmware(void *ctx, const char *name,
+                                                uint8_t **out_data, size_t *out_len)
 {
     if (!ctx || !name || !out_data || !out_len) {
         return -22; /* -EINVAL */
@@ -261,7 +261,7 @@ static void make_pci_desc(const struct udrv_pci_dev *pci, struct dde_pci_desc *d
     }
 }
 
-typedef int32_t (*dde_entry_fn)(const struct dde_host_ops *, struct dde_driver_api *);
+typedef int32_t (UDRV_SYSV_ABI *dde_entry_fn)(const struct dde_host_ops *, struct dde_driver_api *);
 
 static int init_module_inplace(struct udrv_module *mod,
                                EFI_BOOT_SERVICES *bs,

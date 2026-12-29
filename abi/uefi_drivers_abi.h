@@ -18,6 +18,14 @@
 
 #define UEFI_DRIVERS_ABI_VERSION 1u
 
+#ifndef UDRV_SYSV_ABI
+#  if defined(__GNUC__) || defined(__clang__)
+#    define UDRV_SYSV_ABI __attribute__((sysv_abi))
+#  else
+#    define UDRV_SYSV_ABI
+#  endif
+#endif
+
 #define DDE_LOG_ERR   0u
 #define DDE_LOG_WARN  1u
 #define DDE_LOG_INFO  2u
@@ -65,45 +73,45 @@ struct dde_host_ops {
     uint32_t flags;
     void    *ctx;
 
-    void    (*log)(void *ctx, uint32_t level, const char *msg, size_t len);
-    void   *(*alloc_pages)(void *ctx, size_t num_pages);
-    void    (*free_pages)(void *ctx, void *ptr, size_t num_pages);
-    void   *(*alloc_pool)(void *ctx, size_t size, size_t align);
-    void    (*free_pool)(void *ctx, void *ptr);
+    void     (UDRV_SYSV_ABI *log)(void *ctx, uint32_t level, const char *msg, size_t len);
+    void    *(UDRV_SYSV_ABI *alloc_pages)(void *ctx, size_t num_pages);
+    void     (UDRV_SYSV_ABI *free_pages)(void *ctx, void *ptr, size_t num_pages);
+    void    *(UDRV_SYSV_ABI *alloc_pool)(void *ctx, size_t size, size_t align);
+    void     (UDRV_SYSV_ABI *free_pool)(void *ctx, void *ptr);
 
-    uint64_t (*time_us)(void *ctx);
-    void     (*stall_us)(void *ctx, uint64_t us);
+    uint64_t (UDRV_SYSV_ABI *time_us)(void *ctx);
+    void     (UDRV_SYSV_ABI *stall_us)(void *ctx, uint64_t us);
 
-    uint32_t (*pci_read_cfg)(void *pci_handle, uint32_t offset, uint32_t width);
-    void     (*pci_write_cfg)(void *pci_handle, uint32_t offset, uint32_t width, uint32_t val);
-    int32_t  (*pci_enable_io_mem_bm)(void *pci_handle);
+    uint32_t (UDRV_SYSV_ABI *pci_read_cfg)(void *pci_handle, uint32_t offset, uint32_t width);
+    void     (UDRV_SYSV_ABI *pci_write_cfg)(void *pci_handle, uint32_t offset, uint32_t width, uint32_t val);
+    int32_t  (UDRV_SYSV_ABI *pci_enable_io_mem_bm)(void *pci_handle);
 
-    void     (*rx_packet)(void *ctx, const uint8_t *data, size_t len);
-    int32_t  (*read_firmware)(void *ctx, const char *name, uint8_t **out_data, size_t *out_len);
+    void     (UDRV_SYSV_ABI *rx_packet)(void *ctx, const uint8_t *data, size_t len);
+    int32_t  (UDRV_SYSV_ABI *read_firmware)(void *ctx, const char *name, uint8_t **out_data, size_t *out_len);
 };
 
 struct dde_driver_api {
     uint32_t abi_version;
     uint32_t driver_count;
 
-    int32_t (*probe_pci)(const struct dde_pci_desc *desc);
-    int32_t (*poll)(void);
-    int32_t (*tx_packet)(const uint8_t *data, size_t len);
-    int32_t (*get_mac)(uint8_t out_mac[6]);
-    int32_t (*link_up)(void);
-    void    (*shutdown)(void);
+    int32_t (UDRV_SYSV_ABI *probe_pci)(const struct dde_pci_desc *desc);
+    int32_t (UDRV_SYSV_ABI *poll)(void);
+    int32_t (UDRV_SYSV_ABI *tx_packet)(const uint8_t *data, size_t len);
+    int32_t (UDRV_SYSV_ABI *get_mac)(uint8_t out_mac[6]);
+    int32_t (UDRV_SYSV_ABI *link_up)(void);
+    void    (UDRV_SYSV_ABI *shutdown)(void);
 
     /* Optional Wi-Fi (mac80211) extensions (populated when is_wifi != 0). */
     uint32_t is_wifi;
     uint32_t reserved_wifi;
-    int32_t (*wifi_scan)(struct dde_wifi_bss *out_bss, size_t max_bss);
-    int32_t (*wifi_connect)(const uint8_t *ssid, size_t ssid_len,
-                            const uint8_t *pass, size_t pass_len);
-    int32_t (*wifi_disconnect)(void);
-    int32_t (*wifi_status)(struct dde_wifi_status *out_status);
+    int32_t (UDRV_SYSV_ABI *wifi_scan)(struct dde_wifi_bss *out_bss, size_t max_bss);
+    int32_t (UDRV_SYSV_ABI *wifi_connect)(const uint8_t *ssid, size_t ssid_len,
+                                          const uint8_t *pass, size_t pass_len);
+    int32_t (UDRV_SYSV_ABI *wifi_disconnect)(void);
+    int32_t (UDRV_SYSV_ABI *wifi_status)(struct dde_wifi_status *out_status);
 };
 
 /* Entry point of every .udrv ELF64 PIE module (SysV AMD64 ABI). */
-int32_t dde_module_entry(const struct dde_host_ops *ops, struct dde_driver_api *api);
+int32_t UDRV_SYSV_ABI dde_module_entry(const struct dde_host_ops *ops, struct dde_driver_api *api);
 
 #endif /* UEFI_DRIVERS_ABI_H */

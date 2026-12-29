@@ -98,6 +98,20 @@ def stage_upstream_headers(manifest: dict, linux_src: pathlib.Path, out_dir: pat
         if not src.is_file():
             raise FileNotFoundError(f"Missing upstream Linux header: {src}")
         shutil.copyfile(src, hdr_dir / src.name)
+    virtio_linux_dir = hdr_dir / "linux"
+    virtio_linux_dir.mkdir(parents=True, exist_ok=True)
+    for rel in manifest.get("upstream_virtio_linux_headers", []):
+        src = linux_src / rel
+        if not src.is_file():
+            raise FileNotFoundError(f"Missing upstream Linux virtio header: {src}")
+        shutil.copyfile(src, virtio_linux_dir / src.name)
+    virtio_uapi_dir = hdr_dir / "uapi" / "linux"
+    virtio_uapi_dir.mkdir(parents=True, exist_ok=True)
+    for rel in manifest.get("upstream_virtio_uapi_headers", []):
+        src = linux_src / rel
+        if not src.is_file():
+            raise FileNotFoundError(f"Missing upstream Linux uapi virtio header: {src}")
+        shutil.copyfile(src, virtio_uapi_dir / src.name)
 
 
 def audit_relocations(readelf: str, udrv_path: pathlib.Path) -> tuple[int, int, list[str]]:

@@ -221,7 +221,9 @@ struct _EFI_BOOT_SERVICES {
 
     /* DriverSupport Services */
     void *ConnectController;
-    void *DisconnectController;
+    EFI_STATUS (EFIAPI *DisconnectController)(EFI_HANDLE ControllerHandle,
+                                              EFI_HANDLE DriverImageHandle,
+                                              EFI_HANDLE ChildHandle);
 
     /* Open and Close Protocol Services */
     EFI_STATUS (EFIAPI *OpenProtocol)(EFI_HANDLE Handle, const EFI_GUID *Protocol,
