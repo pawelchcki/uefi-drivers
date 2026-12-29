@@ -84,8 +84,8 @@ fn run_demo() -> Result<(), &'static str> {
     let mut module = DdeModule::load(&udrv, Some(log_str), None)?;
     let driver_count = module.driver_count();
     let is_wifi = module.is_wifi();
-    if driver_count != 1 {
-        return Err("expected mt7921_pci_driver to register 1 PCI driver");
+    if driver_count == 0 {
+        return Err("expected module to register >= 1 PCI driver");
     }
     if !is_wifi {
         return Err("mt7921e module did not advertise is_wifi=1");

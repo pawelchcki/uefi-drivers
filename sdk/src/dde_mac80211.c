@@ -518,6 +518,14 @@ void ieee80211_rx_napi(struct ieee80211_hw *hw, struct ieee80211_sta *sta,
 /* --------------------------------------------------------------------------
  * mac80211 registration & DDE Wi-Fi API
  * -------------------------------------------------------------------------- */
+int ieee80211_get_vht_max_nss(struct ieee80211_vht_cap *cap,
+                              enum ieee80211_vht_chanwidth bw,
+                              int mcs, bool ext_nss_bw_capable,
+                              unsigned int max_vht_nss) {
+    (void)cap; (void)bw; (void)mcs; (void)ext_nss_bw_capable;
+    return max_vht_nss ? (int)max_vht_nss : 1;
+}
+
 struct ieee80211_hw *ieee80211_alloc_hw(size_t priv_data_len, const struct ieee80211_ops *ops) {
     struct ieee80211_hw *hw = (struct ieee80211_hw *)kzalloc(sizeof(*hw), GFP_KERNEL);
     if (!hw) return NULL;

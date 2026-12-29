@@ -10,14 +10,16 @@
 /* --------------------------------------------------------------------------
  * Basic Linux kernel integer & annotation types (LP64)
  * -------------------------------------------------------------------------- */
-typedef uint8_t   u8,  __u8;
-typedef uint16_t  u16, __u16;
-typedef uint32_t  u32, __u32;
-typedef unsigned long long u64, __u64;
+typedef uint8_t   u8,  __u8,  u_int8_t;
+typedef uint16_t  u16, __u16, u_int16_t;
+typedef uint32_t  u32, __u32, u_int32_t;
+typedef unsigned long long u64, __u64, u_int64_t;
 typedef int8_t    s8,  __s8;
 typedef int16_t   s16, __s16;
 typedef int32_t   s32, __s32;
 typedef long long s64, __s64;
+typedef int64_t   off_t;
+typedef char     *caddr_t;
 
 typedef uint8_t   unchar;
 typedef uint16_t  ushort;
@@ -62,6 +64,7 @@ typedef int32_t   pid_t;
 #define __init
 #define __exit
 #define __initdata
+#define __initconst
 #define __exitdata
 #define __read_mostly
 #define __ro_after_init
@@ -73,9 +76,18 @@ typedef int32_t   pid_t;
 #define __printf(a, b)      __attribute__((format(printf, a, b)))
 #define __weak              __attribute__((weak))
 #define __counted_by(x)
+#define __nonstring
 #define __acquires(x)
 #define __releases(x)
 #define __must_hold(x)
+#define __acquire(x) do { (void)0; } while (0)
+#define __release(x) do { (void)0; } while (0)
+#define __cond_lock(x, c) (c)
+#define lock_map_acquire(l) do { (void)0; } while (0)
+#define lock_map_acquire_read(l) do { (void)0; } while (0)
+#define lock_map_release(l) do { (void)0; } while (0)
+#define lockdep_assert(cond) do { (void)(cond); } while (0)
+#define fips_enabled 0
 #define __compiletime_error(msg)
 #define typecheck(type, x) ({ type __dummy; typeof(x) __dummy2; (void)(&__dummy == &__dummy2); 1; })
 #define typecheck_pointer(x) ((void)(x), 1)
@@ -105,6 +117,7 @@ typedef int32_t   pid_t;
 #define L1_CACHE_ALIGN(x)   ALIGN(x, L1_CACHE_BYTES)
 #define SMP_CACHE_BYTES     64
 #define ____cacheline_aligned __aligned(SMP_CACHE_BYTES)
+#define ____cacheline_aligned_in_smp __aligned(SMP_CACHE_BYTES)
 #define ____cacheline_internodealigned_in_smp __aligned(SMP_CACHE_BYTES)
 #define ARCH_DMA_MINALIGN   64
 #define MAX_ERRNO           4095
@@ -133,6 +146,20 @@ typedef int32_t   pid_t;
 #define struct_group(NAME, MEMBERS...) \
     __struct_group(/* no tag */, NAME, , MEMBERS)
 #define struct_size(p, member, count) (sizeof(*(p)) + sizeof((p)->member[0]) * (count))
+#define struct_size_t(type, member, count) (sizeof(type) + sizeof(((type *)0)->member[0]) * (count))
+#define __struct_size(p) sizeof(*(p))
+#define DEFINE_RAW_FLEX(type, name, member, count) \
+    union { \
+        u8 bytes[sizeof(type) + sizeof(((type *)0)->member[0]) * (count)]; \
+        type obj; \
+    } __##name##_u = { 0 }; \
+    type *name = &__##name##_u.obj
+#ifndef TRUE
+#define TRUE 1
+#endif
+#ifndef FALSE
+#define FALSE 0
+#endif
 #ifndef static_assert
 #define static_assert(expr, ...) _Static_assert(expr, #expr)
 #endif
@@ -173,7 +200,16 @@ typedef int32_t   pid_t;
 #define ENOSYS      38
 #define EWOULDBLOCK EAGAIN
 #define ENOMSG      42
+#define ELNRNG      48
+#define ENODATA     61
+#define ENOSR       63
+#define ENOLINK     67
+#define ECOMM       70
+#define EPROTO      71
+#define EMSGSIZE    90
 #define EOPNOTSUPP  95
+#define ENOMEDIUM   123
+#define ERFKILL     132
 #define EAFNOSUPPORT 97
 #define EADDRINUSE  98
 #define EADDRNOTAVAIL 99
@@ -214,39 +250,62 @@ static inline int PTR_ERR_OR_ZERO(const void *ptr) {
 })
 #define container_of_const(ptr, type, member) container_of(ptr, type, member)
 #define offsetofend(TYPE, MEMBER) (offsetof(TYPE, MEMBER) + sizeof(((TYPE *)0)->MEMBER))
+#define sizeof_field(TYPE, MEMBER) sizeof((((TYPE *)0)->MEMBER))
+#define flex_array_size(p, member, count) (sizeof((p)->member[0]) * (count))
+#define BITS_PER_TYPE(type) (sizeof(type) * BITS_PER_BYTE)
 
 #define ALIGN(x, a)         (((x) + ((typeof(x))(a) - 1)) & ~((typeof(x))(a) - 1))
 #define ALIGN_DOWN(x, a)    ((x) & ~((typeof(x))(a) - 1))
 #define PTR_ALIGN(p, a)     ((typeof(p))ALIGN((unsigned long)(p), (a)))
 #define IS_ALIGNED(x, a)    (((x) & ((typeof(x))(a) - 1)) == 0)
 #define DIV_ROUND_UP(n, d)  (((n) + (d) - 1) / (d))
+#define DIV_ROUND_DOWN_ULL(ll, d) ((unsigned long long)(ll) / (d))
 #define DIV_ROUND_CLOSEST(x, d) (((x) + ((d) / 2)) / (d))
 #define round_up(x, y)      ((((x) - 1) | ((typeof(x))(y) - 1)) + 1)
 #define round_down(x, y)    ((x) & ~((typeof(x))(y) - 1))
 #define roundup(x, y)       ((((x) + ((y) - 1)) / (y)) * (y))
+#define rounddown(x, y)     ((x) - ((x) % (y)))
+static inline u64 roundup_u64(u64 x, u32 y) { return ((x + y - 1) / y) * y; }
 
 #define min(x, y) ({ typeof(x) _x = (x); typeof(y) _y = (y); _x < _y ? _x : _y; })
 #define max(x, y) ({ typeof(x) _x = (x); typeof(y) _y = (y); _x > _y ? _x : _y; })
+#define min3(x, y, z) min(min((x), (y)), (z))
+#define max3(x, y, z) max(max((x), (y)), (z))
+#define umin(x, y) min_t(unsigned long long, (x), (y))
+#define umax(x, y) max_t(unsigned long long, (x), (y))
 #define min_t(type, x, y) ({ type _x = (x); type _y = (y); _x < _y ? _x : _y; })
 #define max_t(type, x, y) ({ type _x = (x); type _y = (y); _x > _y ? _x : _y; })
 #define clamp(val, lo, hi) min((typeof(val))max(val, lo), hi)
 #define clamp_t(type, val, lo, hi) min_t(type, max_t(type, val, lo), hi)
+#define clamp_val(val, lo, hi) clamp_t(typeof(val), val, lo, hi)
 #define swap(a, b) do { typeof(a) __tmp = (a); (a) = (b); (b) = __tmp; } while (0)
 #define abs(x) ({ long __x = (x); __x < 0 ? -__x : __x; })
+#define abs_diff(a, b) ({ typeof(a) __a = (a); typeof(b) __b = (b); __a > __b ? __a - __b : __b - __a; })
 
 #define BIT(nr)             (1UL << (nr))
 #define BIT_ULL(nr)         (1ULL << (nr))
 #define BITS_TO_LONGS(nr)   DIV_ROUND_UP(nr, BITS_PER_LONG)
+#define BITS_TO_BYTES(nr)   DIV_ROUND_UP(nr, BITS_PER_BYTE)
+#define BITS_TO_U32(nr)     DIV_ROUND_UP(nr, 32)
+#define BITS_TO_U64(nr)     DIV_ROUND_UP(nr, 64)
 #define DECLARE_BITMAP(name, bits) unsigned long name[BITS_TO_LONGS(bits)]
 #define GENMASK(h, l)       (((~0UL) - (1UL << (l)) + 1) & (~0UL >> (BITS_PER_LONG - 1 - (h))))
 #define GENMASK_ULL(h, l)   (((~0ULL) - (1ULL << (l)) + 1) & (~0ULL >> (64 - 1 - (h))))
 
 #define upper_32_bits(n)    ((u32)(((n) >> 16) >> 16))
 #define lower_32_bits(n)    ((u32)((n) & 0xffffffffUL))
+#define U64_MAX             ((u64)~0ULL)
 #define U32_MAX             ((u32)~0U)
 #define U16_MAX             ((u16)~0U)
 #define U8_MAX              ((u8)~0U)
+#define S64_MAX             ((s64)(U64_MAX >> 1))
+#define S64_MIN             (-S64_MAX - 1)
 #define S32_MAX             ((s32)(U32_MAX >> 1))
+#define S32_MIN             (-S32_MAX - 1)
+#define S16_MAX             ((s16)(U16_MAX >> 1))
+#define S16_MIN             ((s16)(-S16_MAX - 1))
+#define S8_MAX              ((s8)(U8_MAX >> 1))
+#define S8_MIN              ((s8)(-S8_MAX - 1))
 #define INT_MAX_K           INT_MAX
 #define UINT_MAX_K          UINT_MAX
 
@@ -265,12 +324,39 @@ void dde_bug(const char *file, int line);
 void dde_warn(const char *file, int line);
 
 static inline int is_power_of_2(unsigned long n) { return (n != 0 && ((n & (n - 1)) == 0)); }
-static inline unsigned long roundup_pow_of_two(unsigned long n) {
+static inline unsigned long __roundup_pow_of_two(unsigned long n) {
     if (n <= 1) return 1;
     return 1UL << (64 - __builtin_clzl(n - 1));
 }
+#define roundup_pow_of_two(n) \
+    (__builtin_constant_p(n) ? (((n) <= 1) ? 1UL : (1UL << (64 - __builtin_clzl((unsigned long)(n) - 1)))) : __roundup_pow_of_two(n))
+static inline unsigned long rounddown_pow_of_two(unsigned long n) {
+    if (n == 0) return 0;
+    return 1UL << (63 - __builtin_clzl(n));
+}
 static inline int fls(unsigned int x) { return x ? 32 - __builtin_clz(x) : 0; }
+static inline unsigned long __fls(unsigned long word) { return 63 - (unsigned long)__builtin_clzl(word); }
 static inline int ffs(int x) { return __builtin_ffs(x); }
+static inline unsigned long ffz(unsigned long word) { return __builtin_ctzl(~word); }
+static inline s32 sign_extend32(u32 value, int index) {
+    u8 shift = (u8)(31 - index);
+    return (s32)(value << shift) >> shift;
+}
+static inline s64 sign_extend64(u64 value, int index) {
+    u8 shift = (u8)(63 - index);
+    return (s64)(value << shift) >> shift;
+}
+static inline unsigned int bcd2bin(unsigned char val) {
+    return (val & 0x0f) + (val >> 4) * 10;
+}
+static inline unsigned char bin2bcd(unsigned int val) {
+    return (unsigned char)(((val / 10) << 4) + (val % 10));
+}
+void sort(void *base, size_t num, size_t size,
+          int (*cmp_func)(const void *, const void *),
+          void (*swap_func)(void *, void *, int size));
+void *bsearch(const void *key, const void *base, size_t num, size_t size,
+              int (*cmp)(const void *key, const void *elt));
 #define ilog2(n) ((n) ? (63 - __builtin_clzll((unsigned long long)(n))) : 0)
 static inline unsigned long __ffs(unsigned long word) { return __builtin_ctzl(word); }
 static inline unsigned long __ffs64(u64 word) { return (unsigned long)__builtin_ctzll(word); }
@@ -284,9 +370,22 @@ static inline unsigned int hweight8(unsigned int w) { return hweight32(w & 0xffu
 static inline unsigned long hweight_long(unsigned long w) {
     return (unsigned long)hweight32((unsigned int)w) + (unsigned long)hweight32((unsigned int)(w >> 32));
 }
+#define HWEIGHT32(w) __builtin_popcount((unsigned int)(w))
+#define HWEIGHT16(w) __builtin_popcount((unsigned int)((w) & 0xffffu))
+#define HWEIGHT8(w)  __builtin_popcount((unsigned int)((w) & 0xffu))
 static inline u64 div_u64(u64 dividend, u32 divisor) { return dividend / divisor; }
+static inline u64 div_u64_rem(u64 dividend, u32 divisor, u32 *remainder) {
+    *remainder = (u32)(dividend % divisor);
+    return dividend / divisor;
+}
 static inline s64 div_s64(s64 dividend, s32 divisor) { return dividend / divisor; }
 static inline u64 div64_u64(u64 dividend, u64 divisor) { return dividend / divisor; }
+#define do_div(n, base) ({ \
+    u32 __base = (u32)(base); \
+    u32 __rem = (u32)((u64)(n) % __base); \
+    (n) = (u64)(n) / __base; \
+    __rem; \
+})
 #define NUMA_NO_NODE (-1)
 
 /* Bitops */
@@ -307,6 +406,14 @@ static inline int test_and_set_bit(long nr, volatile unsigned long *addr) {
     set_bit(nr, addr);
     return old;
 }
+static inline int __test_and_set_bit(long nr, volatile unsigned long *addr) {
+    return test_and_set_bit(nr, addr);
+}
+static inline int __test_and_clear_bit(long nr, volatile unsigned long *addr) {
+    int old = test_bit(nr, addr);
+    clear_bit(nr, addr);
+    return old;
+}
 static inline int test_and_set_bit_lock(long nr, volatile unsigned long *addr) {
     return test_and_set_bit(nr, addr);
 }
@@ -323,14 +430,58 @@ static inline void bitmap_fill(unsigned long *dst, unsigned int nbits) {
     unsigned int len = BITS_TO_LONGS(nbits);
     for (unsigned int i = 0; i < len; i++) dst[i] = ~0UL;
 }
+static inline void bitmap_copy(unsigned long *dst, const unsigned long *src, unsigned int nbits) {
+    unsigned int len = BITS_TO_LONGS(nbits);
+    for (unsigned int i = 0; i < len; i++) dst[i] = src[i];
+}
+static inline void bitmap_or(unsigned long *dst, const unsigned long *src1,
+                             const unsigned long *src2, unsigned int nbits) {
+    unsigned int len = BITS_TO_LONGS(nbits);
+    for (unsigned int i = 0; i < len; i++) dst[i] = src1[i] | src2[i];
+}
+static inline void bitmap_and(unsigned long *dst, const unsigned long *src1,
+                              const unsigned long *src2, unsigned int nbits) {
+    unsigned int len = BITS_TO_LONGS(nbits);
+    for (unsigned int i = 0; i < len; i++) dst[i] = src1[i] & src2[i];
+}
+static inline unsigned int bitmap_weight(const unsigned long *src, unsigned int nbits) {
+    unsigned int w = 0;
+    for (unsigned int i = 0; i < nbits; i++) {
+        if (test_bit((long)i, src)) w++;
+    }
+    return w;
+}
+static inline bool bitmap_empty(const unsigned long *src, unsigned int nbits) {
+    return bitmap_weight(src, nbits) == 0;
+}
 static inline unsigned long find_next_bit(const unsigned long *addr, unsigned long size, unsigned long offset) {
     for (unsigned long i = offset; i < size; i++) {
         if (test_bit((long)i, addr)) return i;
     }
     return size;
 }
+static inline unsigned long find_next_zero_bit(const unsigned long *addr, unsigned long size, unsigned long offset) {
+    for (unsigned long i = offset; i < size; i++) {
+        if (!test_bit((long)i, addr)) return i;
+    }
+    return size;
+}
+static inline unsigned long find_first_bit(const unsigned long *addr, unsigned long size) {
+    return find_next_bit(addr, size, 0);
+}
+static inline unsigned long find_first_zero_bit(const unsigned long *addr, unsigned long size) {
+    return find_next_zero_bit(addr, size, 0);
+}
+static inline unsigned long find_last_bit(const unsigned long *addr, unsigned long size) {
+    for (unsigned long i = size; i > 0; i--) {
+        if (test_bit((long)(i - 1), addr)) return i - 1;
+    }
+    return size;
+}
 #define for_each_set_bit(bit, addr, size) \
     for ((bit) = find_next_bit((addr), (size), 0); (bit) < (size); (bit) = find_next_bit((addr), (size), (bit) + 1))
+#define for_each_clear_bit(bit, addr, size) \
+    for ((bit) = find_next_zero_bit((addr), (size), 0); (bit) < (size); (bit) = find_next_zero_bit((addr), (size), (bit) + 1))
 
 /* Byteorder (x86_64 is little-endian) */
 #ifndef __LITTLE_ENDIAN
@@ -350,9 +501,22 @@ static inline u64 swab64(u64 x) { return __builtin_bswap64(x); }
 #define le32_to_cpu(x)  ((u32)(__le32)(x))
 #define cpu_to_le64(x)  ((__le64)(u64)(x))
 #define le64_to_cpu(x)  ((u64)(__le64)(x))
+#define __cpu_to_le16(x) cpu_to_le16(x)
+#define __le16_to_cpu(x) le16_to_cpu(x)
+#define __cpu_to_le32(x) cpu_to_le32(x)
+#define __le32_to_cpu(x) le32_to_cpu(x)
+#define __cpu_to_le64(x) cpu_to_le64(x)
+#define __le64_to_cpu(x) le64_to_cpu(x)
+#define __constant_cpu_to_le16(x) cpu_to_le16(x)
+#define __constant_cpu_to_le32(x) cpu_to_le32(x)
+#define __constant_le16_to_cpu(x) le16_to_cpu(x)
+#define __constant_le32_to_cpu(x) le32_to_cpu(x)
 #define le16_to_cpup(p) le16_to_cpu(*(const __le16 *)(p))
 #define le32_to_cpup(p) le32_to_cpu(*(const __le32 *)(p))
 #define le64_to_cpup(p) le64_to_cpu(*(const __le64 *)(p))
+#define __le16_to_cpup(p) le16_to_cpup(p)
+#define __le32_to_cpup(p) le32_to_cpup(p)
+#define __le64_to_cpup(p) le64_to_cpup(p)
 static inline void le16_add_cpu(__le16 *var, u16 val) { *var = cpu_to_le16(le16_to_cpu(*var) + val); }
 static inline void le32_add_cpu(__le32 *var, u32 val) { *var = cpu_to_le32(le32_to_cpu(*var) + val); }
 
@@ -367,6 +531,12 @@ static inline void le32_add_cpu(__le32 *var, u32 val) { *var = cpu_to_le32(le32_
 #define be32_to_cpu(x)  __swab32_const(x)
 #define cpu_to_be64(x)  ((__be64)swab64((u64)(x)))
 #define be64_to_cpu(x)  swab64((u64)(__be64)(x))
+#define __cpu_to_be16(x) cpu_to_be16(x)
+#define __be16_to_cpu(x) be16_to_cpu(x)
+#define __cpu_to_be32(x) cpu_to_be32(x)
+#define __be32_to_cpu(x) be32_to_cpu(x)
+#define __cpu_to_be64(x) cpu_to_be64(x)
+#define __be64_to_cpu(x) be64_to_cpu(x)
 #define be16_to_cpup(p) be16_to_cpu(*(const __be16 *)(p))
 #define be32_to_cpup(p) be32_to_cpu(*(const __be32 *)(p))
 #define htons(x)        cpu_to_be16(x)
@@ -381,6 +551,7 @@ static inline u16 get_unaligned_be16(const void *p) { u16 v; __builtin_memcpy(&v
 static inline u32 get_unaligned_be32(const void *p) { u32 v; __builtin_memcpy(&v, p, 4); return swab32(v); }
 static inline void put_unaligned_le16(u16 v, void *p) { __builtin_memcpy(p, &v, 2); }
 static inline void put_unaligned_le32(u32 v, void *p) { __builtin_memcpy(p, &v, 4); }
+static inline void put_unaligned_le64(u64 v, void *p) { __builtin_memcpy(p, &v, 8); }
 static inline void put_unaligned_be16(u16 v, void *p) { u16 b = swab16(v); __builtin_memcpy(p, &b, 2); }
 static inline void put_unaligned_be32(u32 v, void *p) { u32 b = swab32(v); __builtin_memcpy(p, &b, 4); }
 
@@ -408,12 +579,29 @@ static inline void put_unaligned_be32(u32 v, void *p) { u32 b = swab32(v); __bui
  * -------------------------------------------------------------------------- */
 typedef struct { int counter; } atomic_t;
 typedef struct { s64 counter; } atomic64_t;
+typedef struct { atomic_t refs; } refcount_t;
+static inline void refcount_set(refcount_t *r, int n) { r->refs.counter = n; }
+static inline unsigned int refcount_read(const refcount_t *r) { return (unsigned int)r->refs.counter; }
+static inline void refcount_inc(refcount_t *r) { r->refs.counter++; }
+static inline bool refcount_dec_and_test(refcount_t *r) { return (--r->refs.counter) == 0; }
+static inline bool refcount_inc_not_zero(refcount_t *r) {
+    if (r->refs.counter == 0) return false;
+    r->refs.counter++;
+    return true;
+}
 #define ATOMIC_INIT(i) { (i) }
+#define ATOMIC64_INIT(i) { (i) }
 static inline int atomic_read(const atomic_t *v) { return READ_ONCE(v->counter); }
 static inline void atomic_set(atomic_t *v, int i) { WRITE_ONCE(v->counter, i); }
 static inline void atomic_inc(atomic_t *v) { v->counter++; }
 static inline void atomic_dec(atomic_t *v) { v->counter--; }
 static inline int atomic_dec_and_test(atomic_t *v) { return (--v->counter) == 0; }
+static inline int atomic_inc_and_test(atomic_t *v) { return (++v->counter) == 0; }
+static inline int atomic_dec_if_positive(atomic_t *v) {
+    int c = v->counter;
+    if (c > 0) v->counter = c - 1;
+    return c - 1;
+}
 static inline int atomic_inc_return(atomic_t *v) { return ++v->counter; }
 static inline int atomic_dec_return(atomic_t *v) { return --v->counter; }
 static inline void atomic_add(int i, atomic_t *v) { v->counter += i; }
@@ -423,6 +611,20 @@ static inline int atomic_cmpxchg(atomic_t *v, int old, int new_val) {
     if (cur == old) v->counter = new_val;
     return cur;
 }
+static inline int atomic_fetch_add_unless(atomic_t *v, int a, int u) {
+    int cur = v->counter;
+    if (cur != u) v->counter = cur + a;
+    return cur;
+}
+static inline bool atomic_add_unless(atomic_t *v, int a, int u) {
+    return atomic_fetch_add_unless(v, a, u) != u;
+}
+static inline s64 atomic64_read(const atomic64_t *v) { return READ_ONCE(v->counter); }
+static inline void atomic64_set(atomic64_t *v, s64 i) { WRITE_ONCE(v->counter, i); }
+static inline void atomic64_inc(atomic64_t *v) { v->counter++; }
+static inline void atomic64_dec(atomic64_t *v) { v->counter--; }
+static inline s64 atomic64_inc_return(atomic64_t *v) { return ++v->counter; }
+static inline s64 atomic64_add_return(s64 i, atomic64_t *v) { return (v->counter += i); }
 
 typedef struct { int locked; } spinlock_t;
 #define DEFINE_SPINLOCK(x) spinlock_t x = { 0 }
@@ -431,21 +633,28 @@ typedef struct { int locked; } spinlock_t;
 #define spin_unlock(l)     do { (l)->locked = 0; } while (0)
 #define spin_lock_irq(l)   spin_lock(l)
 #define spin_unlock_irq(l) spin_unlock(l)
+#define spin_lock_nested(l, s) do { (void)(s); spin_lock(l); } while (0)
 #define spin_lock_bh(l)    spin_lock(l)
 #define spin_unlock_bh(l)  spin_unlock(l)
 #define spin_lock_irqsave(l, flags)     do { (flags) = 0; (l)->locked = 1; } while (0)
 #define spin_unlock_irqrestore(l, flags) do { (void)(flags); (l)->locked = 0; } while (0)
 #define spin_trylock(l)    (!(l)->locked ? ((l)->locked = 1, 1) : 0)
+#define spin_trylock_bh(l) spin_trylock(l)
 
 struct mutex { int locked; };
 #define DEFINE_MUTEX(x) struct mutex x = { 0 }
 static inline void mutex_init(struct mutex *m) { m->locked = 0; }
+static inline void mutex_destroy(struct mutex *m) { (void)m; }
 static inline void mutex_lock(struct mutex *m) { m->locked = 1; }
 static inline void mutex_unlock(struct mutex *m) { m->locked = 0; }
 static inline int  mutex_trylock(struct mutex *m) { return !m->locked ? (m->locked = 1, 1) : 0; }
 static inline int  mutex_is_locked(struct mutex *m) { return m->locked; }
+struct lock_class_key { int dummy; };
+#define lockdep_set_class(lock, key) do { (void)(lock); (void)(key); } while (0)
 #define lockdep_is_held(l)     ((void)(l), 1)
+static inline void dump_stack(void) {}
 #define lockdep_assert_held(l) do { (void)(l); } while (0)
+#define lockdep_assert_not_held(l) do { (void)(l); } while (0)
 
 static inline void rtnl_lock(void) {}
 static inline void rtnl_unlock(void) {}
@@ -461,6 +670,7 @@ struct rcu_head {
 };
 #define rcu_dereference(p)              (p)
 #define rcu_dereference_protected(p, c) ((void)(c), (p))
+#define rcu_dereference_check(p, c)     ((void)(c), (p))
 #define rcu_dereference_raw(p)          (p)
 #define rcu_access_pointer(p)           (p)
 #define rcu_assign_pointer(p, v)        do { barrier(); (p) = (v); } while (0)
@@ -470,6 +680,19 @@ static inline void call_rcu(struct rcu_head *head, void (*func)(struct rcu_head 
     if (func && head) func(head);
 }
 #define kfree_rcu(ptr, rhf)             do { (void)&(ptr)->rhf; kfree(ptr); } while (0)
+#define __DDE_CONCAT2(a, b) a##b
+#define __DDE_CONCAT(a, b)  __DDE_CONCAT2(a, b)
+static inline int __dde_guard_rcu(void) { return 0; }
+static inline int __dde_guard_mutex(void *m) { (void)m; return 0; }
+static inline int __dde_guard_spinlock(void *l) { (void)l; return 0; }
+static inline int __dde_guard_spinlock_irq(void *l) { (void)l; return 0; }
+static inline int __dde_guard_spinlock_irqsave(void *l) { (void)l; return 0; }
+static inline int __dde_guard_spinlock_bh(void *l) { (void)l; return 0; }
+static inline int __dde_guard_wiphy(void *w) { (void)w; return 0; }
+#define guard(name) int __DDE_CONCAT(__dde_g_, __LINE__) __maybe_unused = __dde_guard_##name
+#define scoped_guard(name, args...) for (int __dde_sg = 0; !__dde_sg; __dde_sg = 1)
+#define DEFINE_GUARD(_name, _type, _lock, _unlock) \
+    static inline int __dde_guard_##_name(_type _T) { (void)_T; return 0; }
 static inline void local_bh_disable(void) {}
 static inline void local_bh_enable(void) {}
 static inline void preempt_disable(void) {}
@@ -515,8 +738,61 @@ static inline void list_del_init(struct list_head *entry) {
     list_del(entry);
     INIT_LIST_HEAD(entry);
 }
+static inline void list_replace(struct list_head *old, struct list_head *n) {
+    n->next = old->next;
+    n->next->prev = n;
+    n->prev = old->prev;
+    n->prev->next = n;
+}
+static inline void list_replace_init(struct list_head *old, struct list_head *n) {
+    list_replace(old, n);
+    INIT_LIST_HEAD(old);
+}
 static inline int list_empty(const struct list_head *head) {
     return head->next == head;
+}
+static inline int list_is_singular(const struct list_head *head) {
+    return !list_empty(head) && (head->next == head->prev);
+}
+static inline void list_move(struct list_head *list, struct list_head *head) {
+    list_del(list);
+    list_add(list, head);
+}
+static inline void list_move_tail(struct list_head *list, struct list_head *head) {
+    list_del(list);
+    list_add_tail(list, head);
+}
+static inline void list_splice_tail(const struct list_head *list, struct list_head *head) {
+    if (!list_empty(list)) {
+        struct list_head *first = list->next;
+        struct list_head *last = list->prev;
+        struct list_head *at = head->prev;
+        first->prev = at;
+        at->next = first;
+        last->next = head;
+        head->prev = last;
+    }
+}
+static inline void list_splice_tail_init(struct list_head *list, struct list_head *head) {
+    if (!list_empty(list)) {
+        list_splice_tail(list, head);
+        INIT_LIST_HEAD(list);
+    }
+}
+static inline void list_cut_position(struct list_head *list, struct list_head *head, struct list_head *entry) {
+    if (list_empty(head)) return;
+    if (list_is_singular(head) && head->next != entry && head != entry) return;
+    if (entry == head) {
+        INIT_LIST_HEAD(list);
+    } else {
+        struct list_head *new_first = entry->next;
+        list->next = head->next;
+        list->next->prev = list;
+        list->prev = entry;
+        entry->next = list;
+        head->next = new_first;
+        new_first->prev = head;
+    }
 }
 static inline void list_splice_init(struct list_head *list, struct list_head *head) {
     if (!list_empty(list)) {
@@ -532,6 +808,15 @@ static inline void list_splice_init(struct list_head *list, struct list_head *he
 }
 #define list_entry(ptr, type, member) container_of(ptr, type, member)
 #define list_first_entry(ptr, type, member) list_entry((ptr)->next, type, member)
+#define list_last_entry(ptr, type, member) list_entry((ptr)->prev, type, member)
+#define list_first_entry_or_null(ptr, type, member) ({ \
+    struct list_head *__head = (ptr); \
+    struct list_head *__pos = __head->next; \
+    __pos != __head ? list_entry(__pos, type, member) : NULL; \
+})
+static inline int list_is_last(const struct list_head *list, const struct list_head *head) {
+    return list->next == head;
+}
 #define list_for_each(pos, head) \
     for ((pos) = (head)->next; (pos) != (head); (pos) = (pos)->next)
 #define list_for_each_safe(pos, n, head) \
@@ -540,14 +825,70 @@ static inline void list_splice_init(struct list_head *list, struct list_head *he
     for ((pos) = list_entry((head)->next, typeof(*(pos)), member); \
          &(pos)->member != (head); \
          (pos) = list_entry((pos)->member.next, typeof(*(pos)), member))
+#define list_for_each_entry_continue(pos, head, member) \
+    for ((pos) = list_entry((pos)->member.next, typeof(*(pos)), member); \
+         &(pos)->member != (head); \
+         (pos) = list_entry((pos)->member.next, typeof(*(pos)), member))
 #define list_for_each_entry_safe(pos, n, head, member) \
     for ((pos) = list_entry((head)->next, typeof(*(pos)), member), \
          (n) = list_entry((pos)->member.next, typeof(*(pos)), member); \
          &(pos)->member != (head); \
          (pos) = (n), (n) = list_entry((n)->member.next, typeof(*(n)), member))
+static inline size_t list_count_nodes(struct list_head *head) {
+    struct list_head *pos;
+    size_t cnt = 0;
+    list_for_each(pos, head) cnt++;
+    return cnt;
+}
 
 struct hlist_node { struct hlist_node *next, **pprev; };
 struct hlist_head { struct hlist_node *first; };
+#define INIT_HLIST_HEAD(ptr) ((ptr)->first = NULL)
+static inline void hlist_add_head(struct hlist_node *n, struct hlist_head *h) {
+    struct hlist_node *first = h->first;
+    n->next = first;
+    if (first) first->pprev = &n->next;
+    h->first = n;
+    n->pprev = &h->first;
+}
+static inline void hlist_del_init(struct hlist_node *n) {
+    if (n->pprev) {
+        struct hlist_node *next = n->next;
+        struct hlist_node **pprev = n->pprev;
+        *pprev = next;
+        if (next) next->pprev = pprev;
+        n->next = NULL;
+        n->pprev = NULL;
+    }
+}
+#define hlist_entry(ptr, type, member) container_of(ptr, type, member)
+#define hlist_entry_safe(ptr, type, member) ({ typeof(ptr) ____ptr = (ptr); ____ptr ? hlist_entry(____ptr, type, member) : NULL; })
+#define hlist_for_each_entry(pos, head, member) \
+    for ((pos) = hlist_entry_safe((head)->first, typeof(*(pos)), member); \
+         (pos); \
+         (pos) = hlist_entry_safe((pos)->member.next, typeof(*(pos)), member))
+#define hlist_for_each_entry_safe(pos, n, head, member) \
+    for ((pos) = hlist_entry_safe((head)->first, typeof(*(pos)), member); \
+         (pos) && ({ (n) = (pos)->member.next; 1; }); \
+         (pos) = hlist_entry_safe((n), typeof(*(pos)), member))
+
+#define DECLARE_HASHTABLE(name, bits) struct hlist_head name[1 << (bits)]
+#define HASH_SIZE(name) (ARRAY_SIZE(name))
+#define HASH_BITS(name) ilog2(HASH_SIZE(name))
+static inline u32 __dde_hash_min(u64 val, unsigned int bits) {
+    return (u32)((val * 0x61C88647ULL) >> (32 - bits)) & ((1u << bits) - 1u);
+}
+#define hash_init(hashtable) do { \
+    for (unsigned int __i = 0; __i < HASH_SIZE(hashtable); __i++) INIT_HLIST_HEAD(&(hashtable)[__i]); \
+} while (0)
+#define hash_add(hashtable, node, key) \
+    hlist_add_head((node), &(hashtable)[__dde_hash_min((u64)(key), HASH_BITS(hashtable))])
+#define hash_del(node) hlist_del_init(node)
+#define hash_for_each_possible(name, obj, member, key) \
+    hlist_for_each_entry((obj), &(name)[__dde_hash_min((u64)(key), HASH_BITS(name))], member)
+#define hash_for_each_safe(name, bkt, tmp, obj, member) \
+    for ((bkt) = 0; (bkt) < HASH_SIZE(name); (bkt)++) \
+        hlist_for_each_entry_safe((obj), (tmp), &(name)[(bkt)], member)
 
 /* --------------------------------------------------------------------------
  * String, memory, printk
@@ -555,7 +896,101 @@ struct hlist_head { struct hlist_node *first; };
 void *memcpy(void *dst, const void *src, size_t n);
 void *memmove(void *dst, const void *src, size_t n);
 void *memset(void *dst, int c, size_t n);
+static inline void memzero_explicit(void *s, size_t count) { memset(s, 0, count); barrier(); }
+static inline void *memchr_inv(const void *start, int c, size_t bytes) {
+    const u8 *p = (const u8 *)start;
+    for (size_t i = 0; i < bytes; i++) {
+        if (p[i] != (u8)c) return (void *)(p + i);
+    }
+    return NULL;
+}
+static inline const char *str_enable_disable(bool v) { return v ? "enable" : "disable"; }
+static inline const char *str_enabled_disabled(bool v) { return v ? "enabled" : "disabled"; }
+static inline const char *str_yes_no(bool v) { return v ? "yes" : "no"; }
+static inline const char *str_on_off(bool v) { return v ? "on" : "off"; }
+static inline const char *str_true_false(bool v) { return v ? "true" : "false"; }
+static inline u32 get_random_u32(void) {
+    static u32 s = 0x12345678u;
+    s = s * 1664525u + 1013904223u;
+    return s;
+}
+static inline u32 get_random_u32_inclusive(u32 floor, u32 ceil) {
+    if (ceil <= floor) return floor;
+    return floor + (get_random_u32() % (ceil - floor + 1));
+}
+static inline u8 get_random_u8(void) { return (u8)get_random_u32(); }
+static inline u16 get_random_u16(void) { return (u16)get_random_u32(); }
+static inline void get_random_bytes(void *buf, size_t nbytes) {
+    u8 *p = (u8 *)buf;
+    for (size_t i = 0; i < nbytes; i++) p[i] = get_random_u8();
+}
 int   memcmp(const void *a, const void *b, size_t n);
+
+static inline int isdigit(int c) { return c >= '0' && c <= '9'; }
+static inline int isupper(int c) { return c >= 'A' && c <= 'Z'; }
+static inline int islower(int c) { return c >= 'a' && c <= 'z'; }
+static inline int isalpha(int c) { return isupper(c) || islower(c); }
+static inline int isalnum(int c) { return isalpha(c) || isdigit(c); }
+static inline int isxdigit(int c) { return isdigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+static inline int isspace(int c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'; }
+static inline int isprint(int c) { return c >= 0x20 && c <= 0x7e; }
+static inline int isascii(int c) { return (unsigned int)c <= 0x7f; }
+static inline int tolower(int c) { return isupper(c) ? (c + 32) : c; }
+static inline int toupper(int c) { return islower(c) ? (c - 32) : c; }
+
+static inline int kstrtol(const char *s, unsigned int base, long *res) {
+    if (!s || !res) return -EINVAL;
+    while (isspace((unsigned char)*s)) s++;
+    int neg = 0;
+    if (*s == '-') { neg = 1; s++; }
+    else if (*s == '+') { s++; }
+    if (base == 0) {
+        if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) { base = 16; s += 2; }
+        else if (s[0] == '0') { base = 8; s++; }
+        else { base = 10; }
+    } else if (base == 16 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        s += 2;
+    }
+    long v = 0;
+    bool any = false;
+    while (*s) {
+        int d = -1;
+        if (*s >= '0' && *s <= '9') d = *s - '0';
+        else if (*s >= 'a' && *s <= 'f') d = *s - 'a' + 10;
+        else if (*s >= 'A' && *s <= 'F') d = *s - 'A' + 10;
+        if (d < 0 || (unsigned int)d >= base) break;
+        v = v * (long)base + d;
+        any = true;
+        s++;
+    }
+    if (!any) return -EINVAL;
+    *res = neg ? -v : v;
+    return 0;
+}
+static inline int kstrtoul(const char *s, unsigned int base, unsigned long *res) {
+    long v = 0;
+    int r = kstrtol(s, base, &v);
+    if (!r) *res = (unsigned long)v;
+    return r;
+}
+static inline int kstrtoint(const char *s, unsigned int base, int *res) {
+    long v = 0;
+    int r = kstrtol(s, base, &v);
+    if (!r) *res = (int)v;
+    return r;
+}
+static inline int kstrtou32(const char *s, unsigned int base, u32 *res) {
+    unsigned long v = 0;
+    int r = kstrtoul(s, base, &v);
+    if (!r) *res = (u32)v;
+    return r;
+}
+static inline int kstrtou8(const char *s, unsigned int base, u8 *res) {
+    unsigned long v = 0;
+    int r = kstrtoul(s, base, &v);
+    if (!r) *res = (u8)v;
+    return r;
+}
 size_t strlen(const char *s);
 size_t strnlen(const char *s, size_t maxlen);
 int   strcmp(const char *a, const char *b);
@@ -573,12 +1008,27 @@ char *strcpy(char *dst, const char *src);
 char *strncpy(char *dst, const char *src, size_t n);
 ssize_t strscpy(char *dst, const char *src, size_t count);
 ssize_t strscpy_pad(char *dst, const char *src, size_t count);
+static inline size_t strlcat(char *dst, const char *src, size_t count) {
+    size_t dlen = strlen(dst), slen = strlen(src);
+    if (dlen < count) {
+        size_t copy = count - dlen - 1;
+        if (copy > slen) copy = slen;
+        memcpy(dst + dlen, src, copy);
+        dst[dlen + copy] = '\0';
+    }
+    return dlen + slen;
+}
 char *strchr(const char *s, int c);
 int   snprintf(char *buf, size_t size, const char *fmt, ...) __printf(3, 4);
 int   scnprintf(char *buf, size_t size, const char *fmt, ...) __printf(3, 4);
 int   vsnprintf(char *buf, size_t size, const char *fmt, va_list ap);
 int   sprintf(char *buf, const char *fmt, ...) __printf(2, 3);
 int   printk(const char *fmt, ...) __printf(1, 2);
+
+struct va_format {
+    const char *fmt;
+    va_list *va;
+};
 
 #define KERN_EMERG   ""
 #define KERN_ALERT   ""
@@ -639,11 +1089,44 @@ void *kvcalloc(size_t n, size_t size, gfp_t flags);
 void *kvzalloc(size_t size, gfp_t flags);
 void  vfree(const void *addr);
 void  kvfree(const void *addr);
+static inline void kfree_sensitive(const void *p) { kfree(p); }
 static inline void *kmemdup(const void *src, size_t len, gfp_t gfp) {
     void *p = kmalloc(len, gfp);
     if (p) memcpy(p, src, len);
     return p;
 }
+static inline void *kvmemdup(const void *src, size_t len, gfp_t gfp) {
+    return kmemdup(src, len, gfp);
+}
+
+/* Minimal kmem_cache backed by kmalloc/kfree */
+#define SLAB_HWCACHE_ALIGN 0x00002000UL
+struct kmem_cache { size_t obj_size; };
+static inline struct kmem_cache *kmem_cache_create(const char *name, unsigned int size,
+                                                   unsigned int align, unsigned int flags,
+                                                   void (*ctor)(void *)) {
+    (void)name; (void)align; (void)flags; (void)ctor;
+    struct kmem_cache *s = (struct kmem_cache *)kzalloc(sizeof(*s), GFP_KERNEL);
+    if (s) s->obj_size = size;
+    return s;
+}
+static inline void kmem_cache_destroy(struct kmem_cache *s) { kfree(s); }
+static inline void *kmem_cache_alloc(struct kmem_cache *s, gfp_t gfp) {
+    return s ? kmalloc(s->obj_size, gfp) : NULL;
+}
+static inline void *kmem_cache_zalloc(struct kmem_cache *s, gfp_t gfp) {
+    return s ? kzalloc(s->obj_size, gfp) : NULL;
+}
+static inline void kmem_cache_free(struct kmem_cache *s, void *x) { (void)s; kfree(x); }
+
+/* Single-core per-CPU stubs */
+typedef struct { unsigned long bits[1]; } cpumask_t;
+#define for_each_possible_cpu(cpu) for ((cpu) = 0; (cpu) < 1; (cpu)++)
+#define alloc_percpu(type) ((type *)kzalloc(sizeof(type), GFP_KERNEL))
+#define free_percpu(ptr) kfree(ptr)
+#define per_cpu_ptr(ptr, cpu) ((void)(cpu), (ptr))
+#define this_cpu_ptr(ptr) (ptr)
+static inline int irq_set_affinity_hint(unsigned int irq, const cpumask_t *m) { (void)irq; (void)m; return 0; }
 static inline unsigned int get_order(unsigned long size) {
     unsigned int order = 0;
     size = (size - 1) >> PAGE_SHIFT;
@@ -662,11 +1145,23 @@ struct page {
 
 struct page *alloc_pages(gfp_t gfp_mask, unsigned int order);
 #define alloc_page(gfp_mask) alloc_pages(gfp_mask, 0)
+static inline struct page *dev_alloc_pages(unsigned int order) {
+    return alloc_pages(GFP_ATOMIC | __GFP_COMP, order);
+}
+static inline struct page *dev_alloc_page(void) { return dev_alloc_pages(0); }
 void __free_pages(struct page *page, unsigned int order);
 #define __free_page(page) __free_pages(page, 0)
 void put_page(struct page *page);
 void get_page(struct page *page);
 struct page *virt_to_head_page(const void *x);
+static inline void free_pages(unsigned long addr, unsigned int order) {
+    struct page *p = virt_to_head_page((const void *)addr);
+    if (p) __free_pages(p, order);
+}
+static inline unsigned long __get_free_pages(gfp_t gfp, unsigned int order) {
+    struct page *p = alloc_pages(gfp, order);
+    return p ? (unsigned long)p->virt_addr : 0;
+}
 static inline void *page_address(const struct page *page) { return page ? page->virt_addr : NULL; }
 static inline void *kmap_local_page(struct page *page) { return page_address(page); }
 static inline void kunmap_local(const void *addr) { (void)addr; }
@@ -714,6 +1209,20 @@ static inline void __ioread32_copy(void *to, const void __iomem *from, size_t co
     const volatile u32 *src = (const volatile u32 *)from;
     while (count--) *dst++ = *src++;
 }
+static inline void memcpy_fromio(void *to, const volatile void __iomem *from, size_t count) {
+    u8 *dst = (u8 *)to;
+    const volatile u8 *src = (const volatile u8 *)from;
+    while (count--) *dst++ = *src++;
+}
+static inline void memcpy_toio(volatile void __iomem *to, const void *from, size_t count) {
+    volatile u8 *dst = (volatile u8 *)to;
+    const u8 *src = (const u8 *)from;
+    while (count--) *dst++ = *src++;
+}
+static inline void memset_io(volatile void __iomem *dst, int c, size_t count) {
+    volatile u8 *d = (volatile u8 *)dst;
+    while (count--) *d++ = (u8)c;
+}
 
 static inline u8 inb(unsigned long port) {
     u8 val;
@@ -751,21 +1260,107 @@ static inline void iounmap(volatile void __iomem *addr) { (void)addr; }
  * -------------------------------------------------------------------------- */
 #define HZ 1000UL
 #define MSEC_PER_SEC 1000L
+#define USEC_PER_MSEC 1000L
 #define USEC_PER_SEC 1000000L
+#define NSEC_PER_USEC 1000L
 #define NSEC_PER_SEC 1000000000L
+#ifndef CLOCK_REALTIME
+#define CLOCK_REALTIME 0
+#endif
+#ifndef CLOCK_BOOTTIME
+#define CLOCK_BOOTTIME 7
+#endif
+typedef s64 time64_t;
 
 extern volatile unsigned long jiffies;
 unsigned long dde_jiffies(void);
 static inline ktime_t ktime_get_boottime(void) { return (ktime_t)dde_jiffies() * 1000000ULL; }
 static inline u64 ktime_get_boottime_ns(void) { return (u64)ktime_get_boottime(); }
+static inline time64_t ktime_get_boottime_seconds(void) { return (time64_t)(dde_jiffies() / 1000UL); }
 static inline ktime_t ktime_get(void) { return ktime_get_boottime(); }
+static inline ktime_t ktime_get_real(void) { return ktime_get_boottime(); }
+static inline ktime_t ktime_get_raw(void) { return ktime_get_boottime(); }
+static inline s64 ktime_to_ns(ktime_t kt) { return (s64)kt; }
+#define NR_CPUS 1
+static inline unsigned int num_possible_cpus(void) { return 1; }
+static inline unsigned int num_online_cpus(void) { return 1; }
+
+#define read_poll_timeout_atomic(op, val, cond, delay_us, timeout_us, delay_before_read, args...) ({ \
+    unsigned long __timeout_us = (timeout_us); \
+    unsigned long __delay_us = (delay_us); \
+    unsigned long __elapsed = 0; \
+    if ((delay_before_read) && __delay_us) { udelay(__delay_us); __elapsed += __delay_us; } \
+    for (;;) { \
+        (val) = op(args); \
+        if (cond) break; \
+        if (__timeout_us && __elapsed >= __timeout_us) { (val) = op(args); break; } \
+        if (__delay_us) { udelay(__delay_us); __elapsed += __delay_us; } \
+        else { udelay(1); __elapsed += 1; } \
+    } \
+    (cond) ? 0 : -ETIMEDOUT; \
+})
+#define read_poll_timeout(op, val, cond, sleep_us, timeout_us, sleep_before_read, args...) \
+    read_poll_timeout_atomic(op, val, cond, sleep_us, timeout_us, sleep_before_read, args)
+#define readx_poll_timeout(op, addr, val, cond, sleep_us, timeout_us) \
+    read_poll_timeout(op, val, cond, sleep_us, timeout_us, false, addr)
+#define readx_poll_timeout_atomic(op, addr, val, cond, delay_us, timeout_us) \
+    read_poll_timeout_atomic(op, val, cond, delay_us, timeout_us, false, addr)
+#define readl_poll_timeout(addr, val, cond, sleep_us, timeout_us) \
+    readx_poll_timeout(readl, addr, val, cond, sleep_us, timeout_us)
+#define readl_poll_timeout_atomic(addr, val, cond, delay_us, timeout_us) \
+    readx_poll_timeout_atomic(readl, addr, val, cond, delay_us, timeout_us)
 static inline ktime_t ktime_sub(ktime_t lhs, ktime_t rhs) { return lhs - rhs; }
 static inline s64 ktime_to_us(ktime_t kt) { return (s64)(kt / 1000ULL); }
 static inline s64 ktime_to_ms(ktime_t kt) { return (s64)(kt / 1000000ULL); }
 static inline s64 ktime_us_delta(ktime_t later, ktime_t earlier) { return ktime_to_us(ktime_sub(later, earlier)); }
+static inline s64 ktime_ms_delta(ktime_t later, ktime_t earlier) { return ktime_to_ms(ktime_sub(later, earlier)); }
 struct device;
+struct scatterlist {
+    struct page *page;
+    unsigned int offset;
+    unsigned int length;
+    dma_addr_t dma_address;
+    unsigned int dma_length;
+    struct scatterlist *chain_next;
+};
+struct sg_table {
+    struct scatterlist *sgl;
+    unsigned int nents;
+    unsigned int orig_nents;
+};
+static inline dma_addr_t sg_dma_address(const struct scatterlist *sg) { return sg->dma_address; }
+static inline unsigned int sg_dma_len(const struct scatterlist *sg) { return sg->dma_length ? sg->dma_length : sg->length; }
+#define for_each_sgtable_dma_sg(sgt, sg, i) \
+    for ((i) = 0, (sg) = (sgt)->sgl; (i) < (sgt)->nents; (i)++, (sg) = sg_next(sg))
+#define DMA_ATTR_SKIP_CPU_SYNC (1UL << 5)
+static inline void sg_init_table(struct scatterlist *sgl, unsigned int nents) {
+    memset(sgl, 0, sizeof(*sgl) * nents);
+}
+static inline void sg_set_page(struct scatterlist *sg, struct page *page, unsigned int len, unsigned int offset) {
+    sg->page = page; sg->length = len; sg->offset = offset;
+}
+static inline void sg_set_buf(struct scatterlist *sg, const void *buf, unsigned int buflen) {
+    sg->page = (struct page *)(uintptr_t)buf; sg->length = buflen; sg->offset = 0;
+}
+static inline void sg_chain(struct scatterlist *prv, unsigned int prv_nents, struct scatterlist *sgl) {
+    if (prv && prv_nents > 0) prv[prv_nents - 1].chain_next = sgl;
+}
+static inline struct scatterlist *sg_next(struct scatterlist *sg) {
+    return sg ? (sg->chain_next ? sg->chain_next : sg + 1) : NULL;
+}
+static inline int sg_nents(struct scatterlist *sg) { return sg ? 1 : 0; }
+#define for_each_sg(sglist, sg, nr, __i) \
+    for (__i = 0, (sg) = (sglist); __i < (nr); __i++, (sg) = sg_next(sg))
+static inline size_t sg_pcopy_from_buffer(struct scatterlist *sgl, unsigned int nents,
+                                          const void *buf, size_t buflen, off_t skip) {
+    (void)sgl; (void)nents; (void)buf; (void)skip; return buflen;
+}
+static inline void _devcd_free_sgtable(struct scatterlist *table) { kfree(table); }
 static inline void dev_coredumpv(struct device *dev, void *data, size_t datalen, gfp_t gfp) {
     (void)dev; (void)datalen; (void)gfp; vfree(data);
+}
+static inline void dev_coredumpsg(struct device *dev, struct scatterlist *table, size_t datalen, gfp_t gfp) {
+    (void)dev; (void)datalen; (void)gfp; _devcd_free_sgtable(table);
 }
 
 static inline unsigned long msecs_to_jiffies(const unsigned int m) { return (unsigned long)m; }
@@ -782,6 +1377,104 @@ static inline unsigned int jiffies_to_msecs(const unsigned long j) { return (uns
 #define time_is_after_eq_jiffies(a)  time_before_eq(jiffies, a)
 #define time_is_before_eq_jiffies(a) time_after_eq(jiffies, a)
 static inline unsigned long round_jiffies(unsigned long j) { return j; }
+static inline unsigned long round_jiffies_up(unsigned long j) { return j; }
+static inline unsigned long round_jiffies_relative(unsigned long j) { return j; }
+
+typedef struct { u8 b[16]; } guid_t;
+typedef struct { u8 b[16]; } uuid_t;
+#define UUID_STRING_LEN 36
+#define GUID_INIT(a, b, c, d0, d1, d2, d3, d4, d5, d6, d7) \
+    ((guid_t){{ (u8)((a) & 0xff), (u8)(((a) >> 8) & 0xff), (u8)(((a) >> 16) & 0xff), (u8)(((a) >> 24) & 0xff), \
+                (u8)((b) & 0xff), (u8)(((b) >> 8) & 0xff), (u8)((c) & 0xff), (u8)(((c) >> 8) & 0xff), \
+                (d0), (d1), (d2), (d3), (d4), (d5), (d6), (d7) }})
+static inline void guid_gen(guid_t *u) { memset(u, 0, sizeof(*u)); }
+
+/* Minimal ACPI object/DSM stubs */
+typedef void *acpi_handle;
+typedef char *acpi_string;
+typedef u32 acpi_status;
+static inline acpi_status acpi_get_handle(acpi_handle parent, acpi_string pathname, acpi_handle *ret_handle) {
+    (void)parent; (void)pathname; if (ret_handle) *ret_handle = NULL; return 5;
+}
+#define ACPI_TYPE_INTEGER 0x01
+#define ACPI_TYPE_STRING  0x02
+#define ACPI_TYPE_BUFFER  0x03
+#define ACPI_TYPE_PACKAGE 0x04
+#define ACPI_SUCCESS(a)   (!(a))
+#define ACPI_FAILURE(a)   ((a) != 0)
+#define AE_OK             0
+#define AE_NOT_FOUND      5
+union acpi_object {
+    u32 type;
+    struct { u32 type; u64 value; } integer;
+    struct { u32 type; u32 length; char *pointer; } string;
+    struct { u32 type; u32 length; u8 *pointer; } buffer;
+    struct { u32 type; u32 count; union acpi_object *elements; } package;
+};
+struct acpi_buffer { size_t length; void *pointer; };
+#define ACPI_ALLOCATE_BUFFER ((size_t)-1)
+static inline acpi_handle ACPI_HANDLE(struct device *dev) { (void)dev; return NULL; }
+static inline union acpi_object *acpi_evaluate_dsm(acpi_handle handle, const guid_t *guid,
+                                                   u64 rev, u64 func, union acpi_object *argv4) {
+    (void)handle; (void)guid; (void)rev; (void)func; (void)argv4; return NULL;
+}
+static inline union acpi_object *acpi_evaluate_dsm_typed(acpi_handle handle, const guid_t *guid,
+                                                         u64 rev, u64 func, union acpi_object *argv4, u32 type) {
+    (void)handle; (void)guid; (void)rev; (void)func; (void)argv4; (void)type; return NULL;
+}
+static inline bool acpi_check_dsm(acpi_handle handle, const guid_t *guid, u64 rev, u64 funcs) {
+    (void)handle; (void)guid; (void)rev; (void)funcs; return false;
+}
+static inline acpi_status acpi_evaluate_object(acpi_handle obj, char *path, void *params, struct acpi_buffer *ret) {
+    (void)obj; (void)path; (void)params; (void)ret; return AE_NOT_FOUND;
+}
+static inline void ACPI_FREE(void *ptr) { kfree(ptr); }
+
+struct timespec64 {
+    s64 tv_sec;
+    long tv_nsec;
+};
+static inline void ktime_get_real_ts64(struct timespec64 *ts) {
+    u64 ns = ktime_get_boottime_ns();
+    ts->tv_sec = (s64)(ns / NSEC_PER_SEC);
+    ts->tv_nsec = (long)(ns % NSEC_PER_SEC);
+}
+
+/* hrtimer stubs */
+enum hrtimer_restart { HRTIMER_NORESTART = 0, HRTIMER_RESTART = 1 };
+enum hrtimer_mode { HRTIMER_MODE_ABS = 0, HRTIMER_MODE_REL = 1, HRTIMER_MODE_REL_PINNED = 5 };
+#ifndef CLOCK_MONOTONIC
+#define CLOCK_MONOTONIC 1
+#endif
+struct hrtimer {
+    enum hrtimer_restart (*function)(struct hrtimer *);
+    ktime_t expires;
+    bool active;
+};
+static inline void hrtimer_init(struct hrtimer *timer, int clock_id, enum hrtimer_mode mode) {
+    (void)clock_id; (void)mode;
+    memset(timer, 0, sizeof(*timer));
+}
+static inline void hrtimer_setup(struct hrtimer *timer, enum hrtimer_restart (*fn)(struct hrtimer *),
+                                 int clock_id, enum hrtimer_mode mode) {
+    hrtimer_init(timer, clock_id, mode);
+    timer->function = fn;
+}
+static inline void hrtimer_start(struct hrtimer *timer, ktime_t tim, enum hrtimer_mode mode) {
+    (void)mode;
+    timer->expires = tim;
+    timer->active = true;
+}
+static inline int hrtimer_cancel(struct hrtimer *timer) {
+    int was = timer->active ? 1 : 0;
+    timer->active = false;
+    return was;
+}
+static inline ktime_t ns_to_ktime(u64 ns) { return (ktime_t)ns; }
+static inline ktime_t ms_to_ktime(u64 ms) { return (ktime_t)(ms * 1000000ULL); }
+static inline ktime_t ktime_set(const s64 secs, const unsigned long nsecs) {
+    return (ktime_t)secs * NSEC_PER_SEC + nsecs;
+}
 
 void udelay(unsigned long usecs);
 void mdelay(unsigned long msecs);
@@ -813,6 +1506,7 @@ static inline void add_timer(struct timer_list *timer) { mod_timer(timer, timer-
 int  del_timer(struct timer_list *timer);
 int  del_timer_sync(struct timer_list *timer);
 int  timer_delete_sync(struct timer_list *timer);
+static inline int timer_delete(struct timer_list *timer) { return del_timer(timer); }
 int  timer_shutdown_sync(struct timer_list *timer);
 
 struct work_struct;
@@ -852,11 +1546,32 @@ bool cancel_work_sync(struct work_struct *work);
 static inline bool cancel_work(struct work_struct *work) { return cancel_work_sync(work); }
 bool cancel_delayed_work(struct delayed_work *dwork);
 bool cancel_delayed_work_sync(struct delayed_work *dwork);
+static inline bool work_pending(const struct work_struct *work) { return work && work->pending; }
+static inline bool delayed_work_pending(const struct delayed_work *dwork) {
+    return dwork && (dwork->delayed_pending || dwork->work.pending);
+}
 void flush_scheduled_work(void);
 struct workqueue_struct { int dummy; };
 #define system_wq ((struct workqueue_struct *)0)
+#define system_highpri_wq ((struct workqueue_struct *)0)
+#define system_unbound_wq ((struct workqueue_struct *)0)
+#define WQ_UNBOUND    BIT(1)
+#define WQ_FREEZABLE  BIT(2)
+#define WQ_MEM_RECLAIM BIT(3)
+#define WQ_HIGHPRI    BIT(4)
+#define WQ_CPU_INTENSIVE BIT(5)
 static inline struct workqueue_struct *alloc_ordered_workqueue(const char *fmt, unsigned int flags, ...) {
     (void)fmt; (void)flags;
+    static struct workqueue_struct wq;
+    return &wq;
+}
+static inline struct workqueue_struct *alloc_workqueue(const char *fmt, unsigned int flags, int max_active, ...) {
+    (void)fmt; (void)flags; (void)max_active;
+    static struct workqueue_struct wq;
+    return &wq;
+}
+static inline struct workqueue_struct *create_singlethread_workqueue(const char *name) {
+    (void)name;
     static struct workqueue_struct wq;
     return &wq;
 }
@@ -878,6 +1593,12 @@ static inline bool mod_delayed_work(struct workqueue_struct *wq, struct delayed_
  * Generic device, DMA, PCI
  * -------------------------------------------------------------------------- */
 struct device_node;
+struct bus_type { const char *name; };
+struct kobject { int dummy; };
+#define KOBJ_CHANGE 2
+static inline int kobject_uevent_env(struct kobject *kobj, int action, char *envp[]) {
+    (void)kobj; (void)action; (void)envp; return 0;
+}
 struct device {
     const char *name;
     void       *driver_data;
@@ -886,7 +1607,36 @@ struct device {
     u64         coherent_dma_mask;
     struct device_node *of_node;
     struct device *parent;
+    struct bus_type *bus;
+    struct kobject kobj;
 };
+static inline void device_release_driver(struct device *dev) { (void)dev; }
+static inline int device_reprobe(struct device *dev) { (void)dev; return 0; }
+static inline struct device *get_device(struct device *dev) { return dev; }
+static inline void put_device(struct device *dev) { (void)dev; }
+static inline int sysfs_create_link(struct kobject *kobj, struct kobject *target, const char *name) {
+    (void)kobj; (void)target; (void)name; return 0;
+}
+static inline void sysfs_remove_link(struct kobject *kobj, const char *name) {
+    (void)kobj; (void)name;
+}
+struct regmap { int dummy; };
+static inline int regmap_update_bits(struct regmap *map, unsigned int reg, unsigned int mask, unsigned int val) {
+    (void)map; (void)reg; (void)mask; (void)val; return 0;
+}
+static inline int regmap_read(struct regmap *map, unsigned int reg, unsigned int *val) {
+    (void)map; (void)reg; if (val) *val = 0; return 0;
+}
+static inline int regmap_write(struct regmap *map, unsigned int reg, unsigned int val) {
+    (void)map; (void)reg; (void)val; return 0;
+}
+struct platform_driver {
+    int (*probe)(void *);
+    void (*remove)(void *);
+    struct { const char *name; const void *of_match_table; } driver;
+};
+static inline int platform_driver_register(struct platform_driver *drv) { (void)drv; return 0; }
+static inline void platform_driver_unregister(struct platform_driver *drv) { (void)drv; }
 
 static inline struct device_node *of_get_child_by_name(const struct device_node *node, const char *name) {
     (void)node; (void)name; return NULL;
@@ -898,11 +1648,26 @@ static inline const void *of_get_property(const struct device_node *node, const 
 static inline int of_property_read_u32(const struct device_node *np, const char *propname, u32 *out) {
     (void)np; (void)propname; (void)out; return -ENOENT;
 }
+static inline int of_property_read_u8(const struct device_node *np, const char *propname, u8 *out) {
+    (void)np; (void)propname; (void)out; return -ENOENT;
+}
+static inline int of_property_read_u8_array(const struct device_node *np, const char *propname, u8 *out, size_t sz) {
+    (void)np; (void)propname; (void)out; (void)sz; return -ENOENT;
+}
+static inline int of_property_read_string(const struct device_node *np, const char *propname, const char **out) {
+    (void)np; (void)propname; (void)out; return -ENOENT;
+}
+static inline int of_property_read_string_index(const struct device_node *np, const char *propname, int index, const char **out) {
+    (void)np; (void)propname; (void)index; (void)out; return -ENOENT;
+}
 static inline bool of_property_read_bool(const struct device_node *np, const char *propname) {
     (void)np; (void)propname; return false;
 }
 static inline int of_get_mac_address(struct device_node *np, u8 *addr) {
     (void)np; (void)addr; return -ENOENT;
+}
+static inline int device_get_mac_address(struct device *dev, char *addr) {
+    (void)dev; (void)addr; return -ENOENT;
 }
 struct property { const char *name; int length; void *value; };
 static inline struct property *of_find_property(const struct device_node *np, const char *name, int *lenp) {
@@ -918,10 +1683,72 @@ struct nvmem_cell { int dummy; };
 static inline struct nvmem_cell *of_nvmem_cell_get(struct device_node *np, const char *id) {
     (void)np; (void)id; return ERR_PTR(-ENOENT);
 }
+static inline struct nvmem_cell *devm_nvmem_cell_get(struct device *dev, const char *id) {
+    (void)dev; (void)id; return ERR_PTR(-ENOENT);
+}
 static inline void *nvmem_cell_read(struct nvmem_cell *cell, size_t *len) {
     (void)cell; if (len) *len = 0; return ERR_PTR(-ENOENT);
 }
 static inline void nvmem_cell_put(struct nvmem_cell *cell) { (void)cell; }
+
+/* GPIO & DMI stubs */
+#define GPIOF_IN            0x01
+#define GPIOF_OUT_INIT_LOW  0x00
+#define GPIOF_OUT_INIT_HIGH 0x02
+static inline int devm_gpio_request_one(struct device *dev, unsigned gpio, unsigned long flags, const char *label) {
+    (void)dev; (void)gpio; (void)flags; (void)label; return -ENODEV;
+}
+static inline int gpio_get_value(unsigned gpio) { (void)gpio; return 0; }
+static inline void gpio_set_value(unsigned gpio, int value) { (void)gpio; (void)value; }
+
+enum dmi_field {
+    DMI_NONE = 0, DMI_BIOS_VENDOR, DMI_BIOS_VERSION, DMI_BIOS_DATE,
+    DMI_SYS_VENDOR, DMI_PRODUCT_NAME, DMI_PRODUCT_VERSION, DMI_PRODUCT_SERIAL,
+    DMI_PRODUCT_UUID, DMI_PRODUCT_SKU, DMI_PRODUCT_FAMILY,
+    DMI_BOARD_VENDOR, DMI_BOARD_NAME, DMI_BOARD_VERSION,
+    DMI_CHASSIS_VENDOR, DMI_CHASSIS_TYPE, DMI_CHASSIS_VERSION,
+};
+struct dmi_strmatch { u8 slot:7; u8 exact_match:1; char substr[79]; };
+struct dmi_system_id {
+    int (*callback)(const struct dmi_system_id *d);
+    const char *ident;
+    struct dmi_strmatch matches[4];
+    void *driver_data;
+};
+#define DMI_MATCH(a, b)       { .slot = (a), .exact_match = 0, .substr = (b) }
+#define DMI_EXACT_MATCH(a, b) { .slot = (a), .exact_match = 1, .substr = (b) }
+static inline int dmi_check_system(const struct dmi_system_id *list) { (void)list; return 0; }
+static inline const struct dmi_system_id *dmi_first_match(const struct dmi_system_id *list) { (void)list; return NULL; }
+struct dmi_header { u8 type; u8 length; u16 handle; };
+static inline int dmi_walk(void (*decode)(const struct dmi_header *, void *), void *private_data) {
+    (void)decode; (void)private_data; return -ENOENT;
+}
+struct pm_qos_request { int dummy; };
+static inline void cpu_latency_qos_add_request(struct pm_qos_request *req, s32 value) { (void)req; (void)value; }
+static inline void cpu_latency_qos_remove_request(struct pm_qos_request *req) { (void)req; }
+enum led_brightness {
+    LED_OFF  = 0,
+    LED_ON   = 1,
+    LED_HALF = 127,
+    LED_FULL = 255,
+};
+struct led_classdev {
+    const char *name;
+    const char *default_trigger;
+    enum led_brightness max_brightness;
+    void (*brightness_set)(struct led_classdev *led_cdev, enum led_brightness brightness);
+    int  (*brightness_set_blocking)(struct led_classdev *led_cdev, enum led_brightness brightness);
+    int  (*blink_set)(struct led_classdev *led_cdev, unsigned long *delay_on, unsigned long *delay_off);
+};
+struct gpio_led {
+    const char *name;
+    const char *default_trigger;
+    unsigned int gpio;
+    unsigned int active_low:1;
+    unsigned int retain_state_suspended:1;
+    unsigned int default_state:2;
+};
+static inline const char *dmi_get_system_info(int field) { (void)field; return NULL; }
 
 static inline const char *dev_name(const struct device *dev) {
     return (dev && dev->name) ? dev->name : "dde-dev";
@@ -932,6 +1759,12 @@ static inline void  dev_set_drvdata(struct device *dev, void *data) { dev->drive
 #define dev_err(dev, fmt, ...)    printk("ERR %s: " fmt, dev_name(dev), ##__VA_ARGS__)
 #define dev_warn(dev, fmt, ...)   printk("WRN %s: " fmt, dev_name(dev), ##__VA_ARGS__)
 #define dev_info(dev, fmt, ...)   printk("INF %s: " fmt, dev_name(dev), ##__VA_ARGS__)
+#define dev_info_once(dev, fmt, ...) dev_info(dev, fmt, ##__VA_ARGS__)
+#define dev_warn_once(dev, fmt, ...) dev_warn(dev, fmt, ##__VA_ARGS__)
+#define dev_warn_ratelimited(dev, fmt, ...) dev_warn(dev, fmt, ##__VA_ARGS__)
+#define dev_err_ratelimited(dev, fmt, ...)  dev_err(dev, fmt, ##__VA_ARGS__)
+#define dev_err_once(dev, fmt, ...)  dev_err(dev, fmt, ##__VA_ARGS__)
+#define dev_crit(dev, fmt, ...)      printk("CRT %s: " fmt, dev_name(dev), ##__VA_ARGS__)
 #define dev_notice(dev, fmt, ...) printk("NTC %s: " fmt, dev_name(dev), ##__VA_ARGS__)
 #define dev_dbg(dev, fmt, ...)    do { if (0) printk(fmt, ##__VA_ARGS__); } while (0)
 
@@ -944,6 +1777,7 @@ enum dma_data_direction {
 };
 
 #define DMA_BIT_MASK(n) (((n) == 64) ? ~0ULL : ((1ULL << ((n) & 63)) - 1))
+#define DMA_MAPPING_ERROR (~(dma_addr_t)0)
 
 void *dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle, gfp_t gfp);
 void  dma_free_coherent(struct device *dev, size_t size, void *cpu_addr, dma_addr_t dma_handle);
@@ -953,10 +1787,50 @@ static inline void *dmam_alloc_coherent(struct device *dev, size_t size, dma_add
 static inline void dmam_free_coherent(struct device *dev, size_t size, void *vaddr, dma_addr_t dma_handle) {
     dma_free_coherent(dev, size, vaddr, dma_handle);
 }
+struct dma_pool { struct device *dev; size_t size; };
+static inline struct dma_pool *dma_pool_create(const char *name, struct device *dev,
+                                               size_t size, size_t align, size_t allocation) {
+    (void)name; (void)align; (void)allocation;
+    struct dma_pool *p = (struct dma_pool *)kzalloc(sizeof(*p), GFP_KERNEL);
+    if (p) { p->dev = dev; p->size = size; }
+    return p;
+}
+static inline struct dma_pool *dmam_pool_create(const char *name, struct device *dev,
+                                                size_t size, size_t align, size_t allocation) {
+    return dma_pool_create(name, dev, size, align, allocation);
+}
+static inline void dma_pool_destroy(struct dma_pool *pool) { kfree(pool); }
+static inline void *dma_pool_alloc(struct dma_pool *pool, gfp_t mem_flags, dma_addr_t *handle) {
+    if (!pool) return NULL;
+    return dma_alloc_coherent(pool->dev, pool->size, handle, mem_flags);
+}
+static inline void *dma_pool_zalloc(struct dma_pool *pool, gfp_t mem_flags, dma_addr_t *handle) {
+    return dma_pool_alloc(pool, mem_flags | __GFP_ZERO, handle);
+}
+static inline void dma_pool_free(struct dma_pool *pool, void *vaddr, dma_addr_t dma) {
+    if (pool) dma_free_coherent(pool->dev, pool->size, vaddr, dma);
+}
 dma_addr_t dma_map_single(struct device *dev, void *ptr, size_t size, enum dma_data_direction dir);
 void  dma_unmap_single(struct device *dev, dma_addr_t addr, size_t size, enum dma_data_direction dir);
 dma_addr_t dma_map_page(struct device *dev, struct page *page, size_t offset, size_t size, enum dma_data_direction dir);
 void  dma_unmap_page(struct device *dev, dma_addr_t addr, size_t size, enum dma_data_direction dir);
+static inline dma_addr_t dma_map_page_attrs(struct device *dev, struct page *page, size_t offset,
+                                            size_t size, enum dma_data_direction dir, unsigned long attrs) {
+    (void)attrs; return dma_map_page(dev, page, offset, size, dir);
+}
+static inline int dma_map_sgtable(struct device *dev, struct sg_table *sgt, enum dma_data_direction dir, unsigned long attrs) {
+    (void)dev; (void)dir; (void)attrs;
+    for (unsigned int i = 0; i < sgt->orig_nents; i++) {
+        struct scatterlist *sg = &sgt->sgl[i];
+        sg->dma_address = (dma_addr_t)((uintptr_t)page_address(sg->page) + sg->offset);
+        sg->dma_length = sg->length;
+    }
+    sgt->nents = sgt->orig_nents;
+    return 0;
+}
+static inline void dma_unmap_sgtable(struct device *dev, struct sg_table *sgt, enum dma_data_direction dir, unsigned long attrs) {
+    (void)dev; (void)sgt; (void)dir; (void)attrs;
+}
 static inline int dma_mapping_error(struct device *dev, dma_addr_t addr) { (void)dev; return addr == 0; }
 static inline void dma_sync_single_for_cpu(struct device *dev, dma_addr_t addr, size_t size, enum dma_data_direction dir) {
     (void)dev; (void)addr; (void)size; (void)dir; rmb();
@@ -982,6 +1856,19 @@ static inline int dma_set_coherent_mask(struct device *dev, u64 mask) { return d
 #define PCI_VENDOR_ID_VMWARE    0x15ad
 #define PCI_VENDOR_ID_MEDIATEK  0x14c3
 #define PCI_VENDOR_ID_ITTIM     0x17aa
+#define PCI_VENDOR_ID_REALTEK   0x10ec
+#define PCI_VENDOR_ID_ATHEROS   0x168c
+#define PCI_VENDOR_ID_QCOM      0x17cb
+#define PCI_VENDOR_ID_BROADCOM  0x14e4
+#define PCI_VENDOR_ID_UBIQUITI  0x0777
+#define PCI_VENDOR_ID_ASMEDIA   0x1b21
+#define PCI_EXT_CAP_ID_L1SS     0x1e
+#define PCI_L1SS_CTL1           0x08
+#define PCI_L1SS_CTL1_L1SS_MASK 0x0000000f
+#define PCI_L1SS_CTL1_PCIPM_L1_1 0x00000001
+#define PCI_L1SS_CTL1_PCIPM_L1_2 0x00000002
+#define PCI_L1SS_CTL1_ASPM_L1_1  0x00000004
+#define PCI_L1SS_CTL1_ASPM_L1_2  0x00000008
 
 #define PCI_COMMAND             0x04
 #define PCI_COMMAND_IO          0x0001
@@ -993,6 +1880,8 @@ static inline int dma_set_coherent_mask(struct device *dev, u64 mask) { return d
 #define PCI_CACHE_LINE_SIZE     0x0c
 #define PCI_LATENCY_TIMER       0x0d
 #define PCI_HEADER_TYPE         0x0e
+#define PCI_BASE_ADDRESS_0      0x10
+#define PCI_BASE_ADDRESS_MEM_TYPE_64 0x04
 #define PCI_SUBSYSTEM_VENDOR_ID 0x2c
 #define PCI_SUBSYSTEM_ID        0x2e
 #define PCI_CAPABILITY_LIST     0x34
@@ -1014,7 +1903,20 @@ static inline int dma_set_coherent_mask(struct device *dev, u64 mask) { return d
 #define PCI_EXP_LNKCTL_CLKREQ_EN 0x0100
 #define PCI_EXP_LNKSTA          18
 #define PCI_EXP_LNKSTA_CLS      0x000f
+#define PCI_EXP_LNKSTA_CLS_2_5GB 0x0001
+#define PCI_EXP_LNKSTA_CLS_5_0GB 0x0002
+#define PCI_EXP_LNKSTA_CLS_8_0GB 0x0003
 #define PCI_EXP_LNKSTA_NLW      0x03f0
+#define PCI_EXP_DEVCTL2         40
+#define PCI_EXP_DEVCTL2_COMP_TMOUT_DIS 0x0010
+#define PCI_EXP_DEVCTL2_LTR_EN  0x0400
+#define PCI_EXT_CAP_ID_ERR      0x01
+#define PCI_ERR_ROOT_COMMAND    0x2c
+#define PCI_ERR_ROOT_ERR_SRC    0x34
+#define PCI_SLOT(devfn)         (((devfn) >> 3) & 0x1f)
+#define PCI_FUNC(devfn)         ((devfn) & 0x07)
+#define PCI_DEVFN(slot, func)   ((((slot) & 0x1f) << 3) | ((func) & 0x07))
+struct msix_entry { u32 vector; u16 entry; };
 
 #define IORESOURCE_IO           0x00000100
 #define IORESOURCE_MEM          0x00000200
@@ -1032,6 +1934,12 @@ static inline int dma_set_coherent_mask(struct device *dev, u64 mask) { return d
 #define PCI_DEVICE(vend, dev) \
     .vendor = (vend), .device = (dev), \
     .subvendor = PCI_ANY_ID, .subdevice = PCI_ANY_ID
+#define PCI_VDEVICE(vend, dev) \
+    .vendor = PCI_VENDOR_ID_##vend, .device = (dev), \
+    .subvendor = PCI_ANY_ID, .subdevice = PCI_ANY_ID
+#define PCI_DEVICE_SUB(vend, dev, subvend, subdev) \
+    .vendor = (vend), .device = (dev), \
+    .subvendor = (subvend), .subdevice = (subdev)
 
 struct pci_device_id {
     u32 vendor, device;
@@ -1082,12 +1990,23 @@ struct pci_error_handlers {
 struct dev_pm_ops {
     int (*suspend)(struct device *dev);
     int (*resume)(struct device *dev);
+    int (*freeze)(struct device *dev);
+    int (*thaw)(struct device *dev);
+    int (*poweroff)(struct device *dev);
+    int (*restore)(struct device *dev);
 };
 #define DEFINE_SIMPLE_DEV_PM_OPS(name, suspend_fn, resume_fn) \
     const struct dev_pm_ops name __maybe_unused = { .suspend = (suspend_fn), .resume = (resume_fn) }
+#define SIMPLE_DEV_PM_OPS(name, suspend_fn, resume_fn) \
+    const struct dev_pm_ops name __maybe_unused = { .suspend = (suspend_fn), .resume = (resume_fn) }
 #define pm_sleep_ptr(ptr) NULL
+static inline bool dev_is_pci(const struct device *dev) { (void)dev; return true; }
+static inline pci_power_t pci_choose_state(struct pci_dev *dev, pm_message_t state) {
+    (void)dev; (void)state; return PCI_D3hot;
+}
 struct device_driver {
     const struct dev_pm_ops *pm;
+    void (*coredump)(struct device *dev);
 };
 
 struct pci_driver {
@@ -1115,6 +2034,10 @@ int  pci_request_selected_regions(struct pci_dev *dev, int bars, const char *res
 void pci_release_selected_regions(struct pci_dev *dev, int bars);
 int  pci_request_regions(struct pci_dev *dev, const char *res_name);
 void pci_release_regions(struct pci_dev *dev);
+static inline int  pci_request_region(struct pci_dev *pdev, int bar, const char *res_name) {
+    (void)pdev; (void)bar; (void)res_name; return 0;
+}
+static inline void pci_release_region(struct pci_dev *pdev, int bar) { (void)pdev; (void)bar; }
 void __iomem *pci_ioremap_bar(struct pci_dev *pdev, int bar);
 int  pci_read_config_byte(const struct pci_dev *dev, int where, u8 *val);
 int  pci_read_config_word(const struct pci_dev *dev, int where, u16 *val);
@@ -1140,6 +2063,56 @@ static inline int pcie_capability_clear_word(struct pci_dev *dev, int pos, u16 c
     if (r) return r;
     return pcie_capability_write_word(dev, pos, (u16)(val & ~clear));
 }
+static inline int pcie_capability_set_word(struct pci_dev *dev, int pos, u16 set) {
+    u16 val = 0;
+    int r = pcie_capability_read_word(dev, pos, &val);
+    if (r) return r;
+    return pcie_capability_write_word(dev, pos, (u16)(val | set));
+}
+static inline int pcie_capability_clear_and_set_word(struct pci_dev *dev, int pos, u16 clear, u16 set) {
+    u16 val = 0;
+    int r = pcie_capability_read_word(dev, pos, &val);
+    if (r) return r;
+    return pcie_capability_write_word(dev, pos, (u16)((val & ~clear) | set));
+}
+static inline void __iomem *pci_iomap(struct pci_dev *dev, int bar, unsigned long maxlen) {
+    (void)maxlen;
+    return pci_ioremap_bar(dev, bar);
+}
+static inline void pci_iounmap(struct pci_dev *dev, void __iomem *p) { (void)dev; (void)p; }
+static inline struct pci_dev *pci_upstream_bridge(struct pci_dev *dev) { (void)dev; return NULL; }
+static inline int pci_enable_msi(struct pci_dev *dev) { (void)dev; return -EOPNOTSUPP; }
+static inline void pci_disable_msi(struct pci_dev *dev) { (void)dev; }
+static inline int pci_find_ext_capability(struct pci_dev *dev, int cap) { (void)dev; (void)cap; return 0; }
+static inline int pci_assign_resource(struct pci_dev *dev, int i) { (void)dev; (void)i; return 0; }
+static inline int pcim_request_all_regions(struct pci_dev *pdev, const char *name) { (void)pdev; (void)name; return 0; }
+static inline void __iomem *pcim_iomap(struct pci_dev *pdev, int bar, unsigned long maxlen) {
+    (void)maxlen; return pci_ioremap_bar(pdev, bar);
+}
+static inline struct pci_dev *pcie_find_root_port(struct pci_dev *dev) { (void)dev; return NULL; }
+static inline bool pci_pme_capable(struct pci_dev *dev, pci_power_t state) { (void)dev; (void)state; return false; }
+static inline int pci_enable_msix_range(struct pci_dev *dev, struct msix_entry *entries, int minvec, int maxvec) {
+    (void)dev; (void)entries; (void)minvec; (void)maxvec; return -EOPNOTSUPP;
+}
+static inline int pci_reset_function(struct pci_dev *dev) { (void)dev; return 0; }
+static inline void pci_lock_rescan_remove(void) {}
+static inline void pci_unlock_rescan_remove(void) {}
+static inline const struct pci_device_id *pci_match_id(const struct pci_device_id *ids, struct pci_dev *dev) {
+    if (!ids || !dev) return NULL;
+    for (const struct pci_device_id *id = ids; id->vendor || id->device; id++) {
+        if (id->vendor != PCI_ANY_ID && id->vendor != dev->vendor) continue;
+        if (id->device != PCI_ANY_ID && id->device != dev->device) continue;
+        return id;
+    }
+    return NULL;
+}
+static inline struct pci_dev *pci_get_slot(struct pci_bus *bus, unsigned int devfn) { (void)bus; (void)devfn; return NULL; }
+static inline void pci_stop_and_remove_bus_device(struct pci_dev *dev) { (void)dev; }
+static inline unsigned int pci_rescan_bus(struct pci_bus *bus) { (void)bus; return 0; }
+#define for_each_pci_dev(d) for ((d) = NULL; (d) != NULL; (d) = NULL)
+#define pci_info(pdev, fmt, ...) dev_info(&(pdev)->dev, fmt, ##__VA_ARGS__)
+#define pci_warn(pdev, fmt, ...) dev_warn(&(pdev)->dev, fmt, ##__VA_ARGS__)
+#define pci_err(pdev, fmt, ...)  dev_err(&(pdev)->dev, fmt, ##__VA_ARGS__)
 #define PCIE_LINK_STATE_L0S  BIT(0)
 #define PCIE_LINK_STATE_L1   BIT(1)
 #define PCIE_LINK_STATE_CLKPM BIT(2)
@@ -1159,6 +2132,11 @@ static inline unsigned long pci_resource_flags(const struct pci_dev *dev, int ba
 static inline void *pci_get_drvdata(struct pci_dev *pdev) { return dev_get_drvdata(&pdev->dev); }
 static inline void  pci_set_drvdata(struct pci_dev *pdev, void *data) { dev_set_drvdata(&pdev->dev, data); }
 static inline bool  pci_is_pcie(struct pci_dev *dev) { return dev->is_pcie; }
+static inline struct pci_dev *pci_get_device(unsigned int vendor, unsigned int device, struct pci_dev *from) {
+    (void)vendor; (void)device; (void)from; return NULL;
+}
+static inline void pci_dev_put(struct pci_dev *dev) { (void)dev; }
+static inline struct pci_dev *pci_dev_get(struct pci_dev *dev) { return dev; }
 #define to_pci_dev(n) container_of(n, struct pci_dev, dev)
 static inline int pci_wake_from_d3(struct pci_dev *dev, bool enable) { (void)dev; (void)enable; return 0; }
 enum system_states { SYSTEM_BOOTING = 0, SYSTEM_RUNNING = 1, SYSTEM_POWER_OFF = 2 };
@@ -1172,13 +2150,17 @@ static inline bool device_may_wakeup(struct device *dev) { (void)dev; return fal
 /* --------------------------------------------------------------------------
  * Interrupts (polled IRQ dispatch in UEFI)
  * -------------------------------------------------------------------------- */
-#define IRQ_NONE     0
-#define IRQ_HANDLED  1
-#define IRQF_SHARED  0x00000080
+#define IRQ_NONE        0
+#define IRQ_HANDLED     1
+#define IRQ_WAKE_THREAD 2
+#define IRQF_SHARED     0x00000080
+#define IRQF_ONESHOT    0x00002000
 
 typedef irqreturn_t (*irq_handler_t)(int irq, void *dev_id);
 
 int  request_irq(unsigned int irq, irq_handler_t handler, unsigned long flags, const char *name, void *dev);
+int  request_threaded_irq(unsigned int irq, irq_handler_t handler, irq_handler_t thread_fn,
+                          unsigned long flags, const char *name, void *dev);
 void free_irq(unsigned int irq, void *dev_id);
 void synchronize_irq(unsigned int irq);
 void disable_irq(unsigned int irq);
@@ -1190,15 +2172,17 @@ void enable_irq(unsigned int irq);
 typedef int (*dde_initcall_t)(void);
 typedef void (*dde_exitcall_t)(void);
 
-extern dde_initcall_t __dde_registered_init;
-extern dde_exitcall_t __dde_registered_exit;
-
 #define module_init(fn) \
-    static void __attribute__((constructor)) __dde_reg_init_##fn(void) { __dde_registered_init = (fn); } \
-    dde_initcall_t __dde_init_ptr __attribute__((used)) = (fn)
+    static const dde_initcall_t __dde_init_##fn \
+        __attribute__((used, section("dde_initcalls"), aligned(8))) = (fn)
 
 #define module_exit(fn) \
-    dde_exitcall_t __dde_exit_ptr __attribute__((used)) = (fn)
+    static const dde_exitcall_t __dde_exit_##fn \
+        __attribute__((used, section("dde_exitcalls"), aligned(8))) = (fn)
+
+#define subsys_initcall(fn) module_init(fn)
+#define core_initcall(fn)   module_init(fn)
+#define late_initcall(fn)   module_init(fn)
 
 #define __stringify_1(x...) #x
 #define __stringify(x...)   __stringify_1(x)
@@ -1214,6 +2198,7 @@ extern dde_exitcall_t __dde_registered_exit;
 #define module_param_array(name, type, nump, perm)
 #define module_param_array_named(name, array, type, nump, perm)
 #define MODULE_FIRMWARE(fw)
+#define MODULE_IMPORT_NS(ns)
 #define module_pci_driver(drv) \
     static int __init __dde_pci_init_##drv(void) { return pci_register_driver(&(drv)); } \
     static void __exit __dde_pci_exit_##drv(void) { pci_unregister_driver(&(drv)); } \
@@ -1222,6 +2207,10 @@ extern dde_exitcall_t __dde_registered_exit;
 #define EXPORT_SYMBOL(sym)
 #define EXPORT_SYMBOL_GPL(sym)
 #define THIS_MODULE NULL
+static inline bool try_module_get(void *m) { (void)m; return true; }
+static inline void module_put(void *m) { (void)m; }
+static inline int request_module_nowait(const char *fmt, ...) { (void)fmt; return 0; }
+static inline int request_module(const char *fmt, ...) { (void)fmt; return 0; }
 #define CAP_NET_ADMIN 12
 static inline bool capable(int cap) { (void)cap; return true; }
 
@@ -1251,6 +2240,7 @@ static inline int unregister_reboot_notifier(struct notifier_block *nb) { (void)
 #define ETH_P_IPV6       0x86DD
 #define ETH_P_TDLS       0x890D
 #define ETH_P_8021AD     0x88A8
+#define IPPROTO_ICMP     1
 #define IPPROTO_TCP      6
 #define IPPROTO_UDP      17
 #define NET_IP_ALIGN     2
@@ -1281,6 +2271,7 @@ static inline int unregister_reboot_notifier(struct notifier_block *nb) { (void)
 #define NETIF_F_IP_CSUM             BIT_ULL(1)
 #define NETIF_F_HW_CSUM             BIT_ULL(3)
 #define NETIF_F_IPV6_CSUM           BIT_ULL(4)
+#define NETIF_F_CSUM_MASK           (NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM | NETIF_F_HW_CSUM)
 #define NETIF_F_HIGHDMA             BIT_ULL(5)
 #define NETIF_F_HW_VLAN_CTAG_TX     BIT_ULL(7)
 #define NETIF_F_HW_VLAN_CTAG_RX     BIT_ULL(8)
@@ -1292,6 +2283,7 @@ static inline int unregister_reboot_notifier(struct notifier_block *nb) { (void)
 #define NETIF_F_RXALL               BIT_ULL(27)
 #define NETIF_F_GSO                 BIT_ULL(11)
 #define NETIF_F_GRO                 BIT_ULL(14)
+#define NETIF_F_HW_TC               BIT_ULL(28)
 
 #define NETIF_MSG_DRV       0x0001
 #define NETIF_MSG_PROBE     0x0002
@@ -1381,6 +2373,17 @@ struct udphdr {
     __sum16 check;
 } __packed;
 
+#define ARPHRD_ETHER 1
+#define ARPOP_REQUEST 1
+#define ARPOP_REPLY   2
+struct arphdr {
+    __be16 ar_hrd;
+    __be16 ar_pro;
+    unsigned char ar_hln;
+    unsigned char ar_pln;
+    __be16 ar_op;
+} __packed;
+
 typedef struct skb_frag {
     struct page *page;
     u32 offset;
@@ -1418,6 +2421,7 @@ struct sk_buff {
     u16                queue_mapping;
     __be16             protocol;
     u8                 ip_summed;
+    __wsum             csum;
     u16                csum_start;
     u16                csum_offset;
     u16                network_header;
@@ -1444,9 +2448,48 @@ static inline unsigned int skb_headlen(const struct sk_buff *skb) { return skb->
 static inline bool skb_is_nonlinear(const struct sk_buff *skb) { return skb->data_len != 0; }
 static inline bool skb_is_gso(const struct sk_buff *skb) { return skb->shinfo.gso_size != 0; }
 static inline bool skb_is_gso_v6(const struct sk_buff *skb) { (void)skb; return false; }
+#define SKB_GSO_TCPV4 BIT(0)
+#define SKB_GSO_TCPV6 BIT(4)
+static inline struct sk_buff *skb_gso_segment(struct sk_buff *skb, netdev_features_t features) {
+    (void)features; return skb;
+}
+#define skb_list_walk_safe(first, skb, next) \
+    for ((skb) = (first), (next) = (skb) ? (skb)->next : NULL; (skb); (skb) = (next), (next) = (skb) ? (skb)->next : NULL)
+struct tso_t {
+    int next_frag_idx;
+    int size;
+    size_t total_len;
+    u16 ip_id;
+    u32 tcp_seq;
+    bool ipv6;
+    char *data;
+};
+static inline int tso_start(struct sk_buff *skb, struct tso_t *tso) {
+    memset(tso, 0, sizeof(*tso));
+    tso->data = (char *)skb->data;
+    tso->size = (int)skb->len;
+    tso->total_len = skb->len;
+    return 0;
+}
+static inline void tso_build_hdr(const struct sk_buff *skb, char *hdr, struct tso_t *tso, int size, bool is_last) {
+    (void)skb; (void)hdr; (void)tso; (void)size; (void)is_last;
+}
+static inline void tso_build_data(const struct sk_buff *skb, struct tso_t *tso, int size) {
+    (void)skb; (void)tso; (void)size;
+}
+static inline int tso_count_descs(const struct sk_buff *skb) { (void)skb; return 1; }
 static inline unsigned int skb_frag_size(const skb_frag_t *frag) { return frag->size; }
 static inline struct page *skb_frag_page(const skb_frag_t *frag) { return frag->page; }
 static inline u32 skb_frag_off(const skb_frag_t *frag) { return frag->offset; }
+static inline void *skb_frag_address(const skb_frag_t *frag) {
+    return (u8 *)page_address(frag->page) + frag->offset;
+}
+static inline bool skb_has_frag_list(const struct sk_buff *skb) { return skb->shinfo.frag_list != NULL; }
+static inline void skb_mark_not_on_list(struct sk_buff *skb) { skb->next = NULL; }
+static inline int skb_to_sgvec(struct sk_buff *skb, struct scatterlist *sg, int offset, int len) {
+    (void)skb; (void)sg; (void)offset; (void)len; return 1;
+}
+static inline void ip_send_check(struct iphdr *iph) { (void)iph; }
 static inline dma_addr_t skb_frag_dma_map(struct device *dev, const skb_frag_t *f, size_t offset, size_t size, enum dma_data_direction dir) {
     return dma_map_page(dev, f->page, f->offset + offset, size, dir);
 }
@@ -1495,6 +2538,12 @@ static inline void *skb_push(struct sk_buff *skb, unsigned int len) {
 static inline void *__skb_push(struct sk_buff *skb, unsigned int len) { return skb_push(skb, len); }
 static inline void skb_mark_for_recycle(struct sk_buff *skb) { (void)skb; }
 static inline unsigned char *skb_mac_header(const struct sk_buff *skb) { return skb->head + skb->mac_header; }
+static inline void skb_set_mac_header(struct sk_buff *skb, const int offset) {
+    skb->mac_header = (u16)((skb->data - skb->head) + offset);
+}
+static inline void skb_reset_mac_header(struct sk_buff *skb) {
+    skb->mac_header = (u16)(skb->data - skb->head);
+}
 static inline void *skb_pull(struct sk_buff *skb, unsigned int len) {
     skb->len -= len;
     return skb->data += len;
@@ -1511,6 +2560,15 @@ static inline int pskb_trim(struct sk_buff *skb, unsigned int len) {
 }
 static inline void skb_copy_to_linear_data(struct sk_buff *skb, const void *from, const unsigned int len) {
     memcpy(skb->data, from, len);
+}
+static inline void skb_copy_from_linear_data(const struct sk_buff *skb, void *to, const unsigned int len) {
+    memcpy(to, skb->data, len);
+}
+static inline void skb_copy_from_linear_data_offset(const struct sk_buff *skb, const int offset, void *to, const unsigned int len) {
+    memcpy(to, skb->data + offset, len);
+}
+static inline int pskb_expand_head(struct sk_buff *skb, int nhead, int ntail, gfp_t gfp_mask) {
+    (void)skb; (void)nhead; (void)ntail; (void)gfp_mask; return 0;
 }
 static inline int skb_put_padto(struct sk_buff *skb, unsigned int len) {
     if (skb->len < len) {
@@ -1535,14 +2593,22 @@ static inline int skb_network_header_len(const struct sk_buff *skb) { return skb
 static inline struct iphdr *ip_hdr(const struct sk_buff *skb) { return (struct iphdr *)skb_network_header(skb); }
 static inline struct ipv6hdr *ipv6_hdr(const struct sk_buff *skb) { return (struct ipv6hdr *)skb_network_header(skb); }
 static inline struct tcphdr *tcp_hdr(const struct sk_buff *skb) { return (struct tcphdr *)skb_transport_header(skb); }
+static inline struct udphdr *udp_hdr(const struct sk_buff *skb) { return (struct udphdr *)skb_transport_header(skb); }
+static inline unsigned int skb_headroom(const struct sk_buff *skb) { return (unsigned int)(skb->data - skb->head); }
+static inline int skb_tailroom(const struct sk_buff *skb) { return (int)(skb->end - skb->tail); }
 static inline unsigned int tcp_hdrlen(const struct sk_buff *skb) { return tcp_hdr(skb)->doff * 4; }
 static inline int skb_tcp_all_headers(const struct sk_buff *skb) {
     return skb_transport_offset(skb) + (int)tcp_hdrlen(skb);
 }
 static inline void tcp_v6_gso_csum_prep(struct sk_buff *skb) { (void)skb; }
 static inline unsigned char *skb_tail_pointer(const struct sk_buff *skb) { return skb->tail; }
+static inline void skb_reset_tail_pointer(struct sk_buff *skb) { skb->tail = skb->data; }
 static inline unsigned char *__pskb_pull_tail(struct sk_buff *skb, int delta) { (void)delta; return skb->tail; }
 static inline void skb_checksum_none_assert(const struct sk_buff *skb) { (void)skb; }
+static inline void skb_postpush_rcsum(struct sk_buff *skb, const void *start, unsigned int len) {
+    (void)skb; (void)start; (void)len;
+}
+static inline int skb_checksum_help(struct sk_buff *skb) { (void)skb; return 0; }
 static inline void skb_record_rx_queue(struct sk_buff *skb, u16 rx_queue) { (void)skb; (void)rx_queue; }
 static inline bool skb_vlan_tag_present(const struct sk_buff *skb) { return skb->vlan_present; }
 static inline u16 skb_vlan_tag_get(const struct sk_buff *skb) { return skb->vlan_tci; }
@@ -1555,12 +2621,42 @@ static inline __be16 vlan_get_protocol(const struct sk_buff *skb) { return skb->
 static inline bool pskb_may_pull(struct sk_buff *skb, unsigned int len) { return skb_headlen(skb) >= len; }
 static inline int skb_header_cloned(const struct sk_buff *skb) { (void)skb; return 0; }
 static inline int skb_linearize(struct sk_buff *skb) { (void)skb; return 0; }
+static inline int __skb_linearize(struct sk_buff *skb) { (void)skb; return 0; }
 static inline void skb_tx_timestamp(struct sk_buff *skb) { (void)skb; }
 
 struct sk_buff *__alloc_skb(unsigned int size, gfp_t gfp_mask, int flags, int node);
 struct sk_buff *alloc_skb(unsigned int size, gfp_t priority);
 struct sk_buff *netdev_alloc_skb(struct net_device *dev, unsigned int length);
 struct sk_buff *netdev_alloc_skb_ip_align(struct net_device *dev, unsigned int length);
+static inline struct sk_buff *__dev_alloc_skb(unsigned int length, gfp_t gfp_mask) {
+    (void)gfp_mask;
+    return netdev_alloc_skb(NULL, length);
+}
+static inline struct sk_buff *dev_alloc_skb(unsigned int length) {
+    return __dev_alloc_skb(length, GFP_ATOMIC);
+}
+static inline struct sk_buff *skb_copy(const struct sk_buff *skb, gfp_t gfp) {
+    if (!skb) return NULL;
+    struct sk_buff *nskb = alloc_skb(skb->len + skb_headroom(skb) + 64, gfp);
+    if (!nskb) return NULL;
+    skb_reserve(nskb, (int)skb_headroom(skb));
+    skb_put_data(nskb, skb->data, skb->len);
+    memcpy(nskb->cb, skb->cb, sizeof(nskb->cb));
+    nskb->dev = skb->dev;
+    nskb->protocol = skb->protocol;
+    return nskb;
+}
+static inline struct sk_buff *skb_realloc_headroom(struct sk_buff *skb, unsigned int headroom) {
+    if (!skb) return NULL;
+    struct sk_buff *nskb = alloc_skb(skb->len + headroom + 64, GFP_ATOMIC);
+    if (!nskb) return NULL;
+    skb_reserve(nskb, (int)headroom);
+    skb_put_data(nskb, skb->data, skb->len);
+    memcpy(nskb->cb, skb->cb, sizeof(nskb->cb));
+    nskb->dev = skb->dev;
+    nskb->protocol = skb->protocol;
+    return nskb;
+}
 struct sk_buff *napi_alloc_skb(void *napi, unsigned int length);
 struct sk_buff *build_skb(void *data, unsigned int frag_size);
 static inline struct sk_buff *napi_build_skb(void *data, unsigned int frag_size) { return build_skb(data, frag_size); }
@@ -1597,6 +2693,7 @@ static inline __sum16 tcp_v6_check(int len, const struct in6_addr *saddr, const 
 static inline __wsum csum_unfold(__sum16 n) { return (__wsum)n; }
 
 /* NAPI */
+#define NAPI_POLL_WEIGHT 64
 struct napi_struct {
     struct list_head   poll_list;
     struct net_device *dev;
@@ -1614,7 +2711,9 @@ static inline void netif_napi_set_irq(struct napi_struct *napi, int irq) { (void
 static inline void napi_free_frags(struct napi_struct *napi) { (void)napi; }
 void napi_enable(struct napi_struct *n);
 void napi_disable(struct napi_struct *n);
-void napi_schedule(struct napi_struct *n);
+static inline void napi_synchronize(const struct napi_struct *n) { (void)n; }
+static inline bool napi_is_scheduled(struct napi_struct *n) { return n && n->scheduled; }
+bool napi_schedule(struct napi_struct *n);
 bool napi_schedule_prep(struct napi_struct *n);
 void __napi_schedule(struct napi_struct *n);
 bool napi_complete_done(struct napi_struct *n, int work_done);
@@ -1660,6 +2759,20 @@ struct netdev_hw_addr_list {
 #define netdev_for_each_mc_addr(ha, dev) list_for_each_entry(ha, &(dev)->mc.list, list)
 #define netdev_uc_count(dev) ((dev)->uc.count)
 #define netdev_for_each_uc_addr(ha, dev) list_for_each_entry(ha, &(dev)->uc.list, list)
+#define netdev_hw_addr_list_count(l) ((l)->count)
+#define netdev_hw_addr_list_for_each(ha, l) list_for_each_entry(ha, &(l)->list, list)
+static inline void netdev_rss_key_fill(void *buffer, size_t len) { get_random_bytes(buffer, len); }
+
+/* Minimal PTP clock structs (for drivers embedding ptp_clock_info) */
+struct ptp_clock;
+struct ptp_clock_info {
+    void *owner;
+    char name[16];
+    s32 max_adj;
+    int (*getcrosststamp)(struct ptp_clock_info *ptp, void *cts);
+    int (*gettime64)(struct ptp_clock_info *ptp, struct timespec64 *ts);
+    int (*adjtime)(struct ptp_clock_info *ptp, s64 delta);
+};
 
 struct sockaddr {
     unsigned short sa_family;
@@ -1755,6 +2868,12 @@ static inline bool is_unicast_ether_addr(const u8 *addr) {
 static inline bool ether_addr_equal(const u8 *a, const u8 *b) {
     return memcmp(a, b, ETH_ALEN) == 0;
 }
+static inline bool ether_addr_equal_64bits(const u8 *a, const u8 *b) {
+    return memcmp(a, b, ETH_ALEN) == 0;
+}
+static inline bool ether_addr_equal_unaligned(const u8 *a, const u8 *b) {
+    return memcmp(a, b, ETH_ALEN) == 0;
+}
 static inline void ether_addr_copy(u8 *dst, const u8 *src) {
     memcpy(dst, src, ETH_ALEN);
 }
@@ -1835,6 +2954,7 @@ static inline bool netdev_xmit_more(void) { return false; }
 #define WAKE_MAGIC    (1 << 5)
 #define ETH_GSTRING_LEN 32
 #define ETH_SS_STATS    1
+#define ETHTOOL_FWVERS_LEN 32
 
 struct ethtool_stats { u32 cmd; u32 n_stats; };
 struct ethtool_eeprom {
@@ -1860,19 +2980,38 @@ struct firmware {
 int  request_firmware(const struct firmware **fw, const char *name, struct device *device);
 int  firmware_request_nowarn(const struct firmware **fw, const char *name, struct device *device);
 void release_firmware(const struct firmware *fw);
+static inline int request_firmware_nowait(void *module, bool uevent, const char *name,
+                                          struct device *device, gfp_t gfp, void *context,
+                                          void (*cont)(const struct firmware *fw, void *context)) {
+    (void)module; (void)uevent; (void)gfp;
+    const struct firmware *fw = NULL;
+    int rc = request_firmware(&fw, name, device);
+    if (cont) cont(rc == 0 ? fw : NULL, context);
+    return 0;
+}
+static inline int request_firmware_direct(const struct firmware **fw, const char *name, struct device *device) {
+    return request_firmware(fw, name, device);
+}
 
 /* Tasklets (pumped cooperatively in dde_poll_impl) */
 struct tasklet_struct {
     void (*func)(unsigned long);
+    void (*callback)(struct tasklet_struct *t);
     unsigned long data;
+    bool use_callback;
     bool scheduled;
     bool enabled;
 };
 void tasklet_init(struct tasklet_struct *t, void (*func)(unsigned long), unsigned long data);
+void tasklet_setup(struct tasklet_struct *t, void (*callback)(struct tasklet_struct *t));
 void tasklet_schedule(struct tasklet_struct *t);
+static inline void tasklet_hi_schedule(struct tasklet_struct *t) { tasklet_schedule(t); }
 void tasklet_kill(struct tasklet_struct *t);
 static inline void tasklet_disable(struct tasklet_struct *t) { if (t) t->enabled = false; }
+static inline void tasklet_disable_in_atomic(struct tasklet_struct *t) { tasklet_disable(t); }
 static inline void tasklet_enable(struct tasklet_struct *t)  { if (t) t->enabled = true; }
+#define from_tasklet(var, callback_tasklet, tasklet_fieldname) \
+    container_of(callback_tasklet, typeof(*(var)), tasklet_fieldname)
 
 /* Cooperative wait queues & completions (pump IRQ/tasklet/NAPI while waiting!) */
 typedef struct { int dummy; } wait_queue_head_t;
@@ -1897,10 +3036,21 @@ static inline void init_completion(struct completion *x) { x->done = 0; }
 static inline void reinit_completion(struct completion *x) { x->done = 0; }
 static inline void complete(struct completion *x) { x->done++; }
 static inline void complete_all(struct completion *x) { x->done = ~0u; }
+static inline bool completion_done(struct completion *x) { return x->done > 0; }
 static inline unsigned long wait_for_completion_timeout(struct completion *x, unsigned long timeout) {
     unsigned long r = (unsigned long)wait_event_timeout(x->wait, x->done > 0, timeout);
     if (x->done > 0 && x->done != ~0u) x->done--;
     return r;
+}
+static inline void wait_for_completion(struct completion *x) {
+    (void)wait_for_completion_timeout(x, 5000);
+}
+static inline int wait_for_completion_interruptible(struct completion *x) {
+    wait_for_completion(x);
+    return 0;
+}
+static inline long wait_for_completion_interruptible_timeout(struct completion *x, unsigned long timeout) {
+    return (long)wait_for_completion_timeout(x, timeout);
 }
 
 /* sk_buff queue */
@@ -1914,13 +3064,31 @@ void skb_queue_head_init(struct sk_buff_head *list);
 static inline void __skb_queue_head_init(struct sk_buff_head *list) { skb_queue_head_init(list); }
 void __skb_queue_tail(struct sk_buff_head *list, struct sk_buff *newsk);
 void skb_queue_tail(struct sk_buff_head *list, struct sk_buff *newsk);
+void __skb_queue_head(struct sk_buff_head *list, struct sk_buff *newsk);
+static inline void skb_queue_head(struct sk_buff_head *list, struct sk_buff *newsk) {
+    __skb_queue_head(list, newsk);
+}
 struct sk_buff *__skb_dequeue(struct sk_buff_head *list);
 struct sk_buff *skb_dequeue(struct sk_buff_head *list);
+struct sk_buff *skb_dequeue_tail(struct sk_buff_head *list);
+static inline struct sk_buff *skb_peek_tail(const struct sk_buff_head *list) {
+    return list->qlen ? list->prev : NULL;
+}
+static inline u32 skb_queue_len_lockless(const struct sk_buff_head *list) { return list->qlen; }
 void skb_queue_purge(struct sk_buff_head *list);
 static inline void __skb_queue_purge(struct sk_buff_head *list) { skb_queue_purge(list); }
 static inline void skb_queue_splice_tail_init(struct sk_buff_head *list, struct sk_buff_head *head) {
     struct sk_buff *skb;
     while ((skb = __skb_dequeue(list)) != NULL) __skb_queue_tail(head, skb);
+}
+static inline void skb_queue_splice_tail(struct sk_buff_head *list, struct sk_buff_head *head) {
+    skb_queue_splice_tail_init(list, head);
+}
+static inline void skb_queue_splice_init(struct sk_buff_head *list, struct sk_buff_head *head) {
+    skb_queue_splice_tail_init(list, head);
+}
+static inline bool skb_queue_is_first(const struct sk_buff_head *list, const struct sk_buff *skb) {
+    return skb == list->next;
 }
 static inline struct sk_buff *skb_peek(const struct sk_buff_head *list) {
     return list->qlen ? list->next : NULL;
@@ -1933,6 +3101,9 @@ static inline void __skb_unlink(struct sk_buff *skb, struct sk_buff_head *list) 
     if (prev) prev->next = next;
     skb->next = skb->prev = NULL;
     if (list->qlen > 0) list->qlen--;
+}
+static inline void skb_unlink(struct sk_buff *skb, struct sk_buff_head *list) {
+    __skb_unlink(skb, list);
 }
 static inline void skb_list_del_init(struct sk_buff *skb) {
     if (skb) list_del_init(&skb->list);
@@ -1949,6 +3120,9 @@ static inline void *devm_kmalloc(struct device *dev, size_t size, gfp_t gfp) { (
 static inline void *devm_kzalloc(struct device *dev, size_t size, gfp_t gfp) { (void)dev; return kzalloc(size, gfp); }
 static inline void *devm_kcalloc(struct device *dev, size_t n, size_t sz, gfp_t gfp) { (void)dev; return kcalloc(n, sz, gfp); }
 static inline void *devm_kmemdup(struct device *dev, const void *src, size_t len, gfp_t gfp) { (void)dev; return kmemdup(src, len, gfp); }
+static inline void *devm_kmemdup_array(struct device *dev, const void *src, size_t n, size_t size, gfp_t gfp) {
+    return devm_kmemdup(dev, src, n * size, gfp);
+}
 static inline void  devm_kfree(struct device *dev, const void *p) { (void)dev; kfree(p); }
 static inline char *devm_kasprintf(struct device *dev, gfp_t gfp, const char *fmt, ...) {
     (void)dev;
@@ -1961,13 +3135,17 @@ static inline char *devm_kasprintf(struct device *dev, gfp_t gfp, const char *fm
     return p;
 }
 
-/* hwmon / sysfs minimal stubs */
+/* hwmon / thermal / sysfs minimal stubs */
 struct attribute { const char *name; umode_t mode; };
 struct attribute_group { const char *name; struct attribute **attrs; };
 struct device_attribute { struct attribute attr; };
 struct sensor_device_attribute { struct device_attribute dev_attr; int index; };
 #define to_sensor_dev_attr(_dev_attr) container_of((_dev_attr), struct sensor_device_attribute, dev_attr)
+#define SENSOR_DEVICE_ATTR(_name, _mode, _show, _store, _index) \
+    struct sensor_device_attribute sensor_dev_attr_##_name __maybe_unused = { .index = (_index) }
 #define SENSOR_DEVICE_ATTR_RO(_name, _func, _index) \
+    struct sensor_device_attribute sensor_dev_attr_##_name __maybe_unused = { .index = (_index) }
+#define SENSOR_DEVICE_ATTR_RW(_name, _func, _index) \
     struct sensor_device_attribute sensor_dev_attr_##_name __maybe_unused = { .index = (_index) }
 #define ATTRIBUTE_GROUPS(_name) \
     static const struct attribute_group _name##_group __maybe_unused = { .attrs = _name##_attrs }; \
@@ -1976,15 +3154,35 @@ static inline struct device *devm_hwmon_device_register_with_groups(
         struct device *dev, const char *name, void *drvdata, const struct attribute_group **groups) {
     (void)dev; (void)name; (void)drvdata; (void)groups; return dev;
 }
+struct thermal_cooling_device {
+    void *devdata;
+    struct device device;
+};
+struct thermal_cooling_device_ops {
+    int (*get_max_state)(struct thermal_cooling_device *, unsigned long *);
+    int (*get_cur_state)(struct thermal_cooling_device *, unsigned long *);
+    int (*set_cur_state)(struct thermal_cooling_device *, unsigned long);
+};
+static inline struct thermal_cooling_device *thermal_cooling_device_register(
+        const char *type, void *devdata, const struct thermal_cooling_device_ops *ops) {
+    (void)type; (void)devdata; (void)ops; return NULL;
+}
+static inline void thermal_cooling_device_unregister(struct thermal_cooling_device *cdev) { (void)cdev; }
 static inline int devm_request_irq(struct device *dev, unsigned int irq, irq_handler_t handler,
                                    unsigned long irqflags, const char *devname, void *dev_id) {
     (void)dev; return request_irq(irq, handler, irqflags, devname, dev_id);
+}
+static inline int devm_request_threaded_irq(struct device *dev, unsigned int irq,
+                                            irq_handler_t handler, irq_handler_t thread_fn,
+                                            unsigned long irqflags, const char *devname, void *dev_id) {
+    (void)dev; return request_threaded_irq(irq, handler, thread_fn, irqflags, devname, dev_id);
 }
 static inline void devm_free_irq(struct device *dev, unsigned int irq, void *dev_id) {
     (void)dev; free_irq(irq, dev_id);
 }
 
 #define PCI_IRQ_LEGACY    (1 << 0)
+#define PCI_IRQ_INTX      PCI_IRQ_LEGACY
 #define PCI_IRQ_MSI       (1 << 1)
 #define PCI_IRQ_MSIX      (1 << 2)
 #define PCI_IRQ_ALL_TYPES (PCI_IRQ_LEGACY | PCI_IRQ_MSI | PCI_IRQ_MSIX)
@@ -2013,5 +3211,6 @@ static inline int  pci_irq_vector(struct pci_dev *dev, unsigned int nr) { (void)
 
 /* CRC32 / misc */
 u32 ether_crc_le(int length, unsigned char *data);
+u32 crc32_le(u32 crc, unsigned char const *p, size_t len);
 
 #endif /* UEFI_DRIVERS_LINUX_COMPAT_H */
