@@ -163,7 +163,7 @@ ATL1C_SRCS := \
 # --- Wi-Fi driver source lists ---
 MT76_DIR := $(LINUX_SRC)/drivers/net/wireless/mediatek/mt76
 MT7921E_SRCS := \
-	src/dde_mt7921e_stubs.c \
+	src/stubs/mt76_stubs.c \
 	$(MT76_DIR)/agg-rx.c \
 	$(MT76_DIR)/channel.c \
 	$(MT76_DIR)/dma.c \

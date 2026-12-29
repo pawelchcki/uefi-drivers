@@ -241,31 +241,30 @@ static void fmt_uint(char *buf, size_t size, size_t *pos, u64 v, int base, bool 
     while (n--) fmt_put(buf, size, pos, tmp[n]);
 }
 
+static void fmt_mac(char *buf, size_t size, size_t *pos, const u8 m[6]) {
+    for (int i = 0; i < 6; i++) {
+        if (i) fmt_put(buf, size, pos, ':');
+        fmt_uint(buf, size, pos, m[i], 16, false, 2, '0');
+    }
+}
+
 int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
     size_t pos = 0;
     if (!fmt) return 0;
     while (*fmt) {
-        if (*fmt != '%') {
-            fmt_put(buf, size, &pos, *fmt++);
-            continue;
-        }
+        if (*fmt != '%') { fmt_put(buf, size, &pos, *fmt++); continue; }
         fmt++;
         char pad = ' ';
-        int width = 0;
+        int width = 0, lcnt = 0;
         while (*fmt == '0' || *fmt == '-' || *fmt == '+' || *fmt == ' ' || *fmt == '#') {
-            if (*fmt == '0') pad = '0';
-            fmt++;
+            if (*fmt++ == '0') pad = '0';
         }
-        while (*fmt >= '0' && *fmt <= '9') {
-            width = width * 10 + (*fmt - '0');
-            fmt++;
-        }
+        while (*fmt >= '0' && *fmt <= '9') width = width * 10 + (*fmt++ - '0');
         if (*fmt == '.') {
             fmt++;
             if (*fmt == '*') { (void)va_arg(ap, int); fmt++; }
             else while (*fmt >= '0' && *fmt <= '9') fmt++;
         }
-        int lcnt = 0;
         while (*fmt == 'l' || *fmt == 'h' || *fmt == 'z') {
             if (*fmt == 'l' || *fmt == 'z') lcnt++;
             fmt++;
@@ -275,37 +274,21 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
         case '%': fmt_put(buf, size, &pos, '%'); break;
         case 'c': fmt_put(buf, size, &pos, (char)va_arg(ap, int)); break;
         case 's': fmt_str(buf, size, &pos, va_arg(ap, const char *)); break;
-        case 'd':
-        case 'i': {
-            s64 v = lcnt >= 1 ? va_arg(ap, long) : (s64)va_arg(ap, int);
+        case 'd': case 'i': {
+            s64 v = lcnt ? va_arg(ap, long) : (s64)va_arg(ap, int);
             if (v < 0) { fmt_put(buf, size, &pos, '-'); v = -v; }
             fmt_uint(buf, size, &pos, (u64)v, 10, false, width, pad);
             break;
         }
-        case 'u': {
-            u64 v = lcnt >= 1 ? va_arg(ap, unsigned long) : (u64)va_arg(ap, unsigned int);
-            fmt_uint(buf, size, &pos, v, 10, false, width, pad);
-            break;
-        }
-        case 'x':
-        case 'X': {
-            u64 v = lcnt >= 1 ? va_arg(ap, unsigned long) : (u64)va_arg(ap, unsigned int);
-            fmt_uint(buf, size, &pos, v, 16, spec == 'X', width, pad);
+        case 'u': case 'x': case 'X': {
+            u64 v = lcnt ? va_arg(ap, unsigned long) : (u64)va_arg(ap, unsigned int);
+            fmt_uint(buf, size, &pos, v, spec == 'u' ? 10 : 16, spec == 'X', width, pad);
             break;
         }
         case 'p': {
             const void *ptr = va_arg(ap, const void *);
-            if (*fmt == 'M' && ptr) {
-                const u8 *m = (const u8 *)ptr;
-                fmt++;
-                for (int i = 0; i < 6; i++) {
-                    if (i) fmt_put(buf, size, &pos, ':');
-                    fmt_uint(buf, size, &pos, m[i], 16, false, 2, '0');
-                }
-            } else {
-                fmt_str(buf, size, &pos, "0x");
-                fmt_uint(buf, size, &pos, (u64)(uintptr_t)ptr, 16, false, 0, '0');
-            }
+            if (*fmt == 'M' && ptr) { fmt++; fmt_mac(buf, size, &pos, (const u8 *)ptr); }
+            else { fmt_str(buf, size, &pos, "0x"); fmt_uint(buf, size, &pos, (u64)(uintptr_t)ptr, 16, false, 0, '0'); }
             break;
         }
         default:
@@ -531,17 +514,20 @@ int idr_alloc(struct idr *idr, void *ptr, int start, int end, gfp_t gfp) {
     return -ENOSPC;
 }
 
+static inline void *idr_decode(void *p) {
+    return p == (void *)1 ? NULL : p;
+}
+
 void *idr_remove(struct idr *idr, unsigned long id) {
     if (!idr || !idr->slots || id >= (unsigned long)idr->cap) return NULL;
     void *old = idr->slots[id];
     idr->slots[id] = NULL;
-    return old == (void *)1 ? NULL : old;
+    return idr_decode(old);
 }
 
 void *idr_find(const struct idr *idr, unsigned long id) {
     if (!idr || !idr->slots || id >= (unsigned long)idr->cap) return NULL;
-    void *p = idr->slots[id];
-    return p == (void *)1 ? NULL : p;
+    return idr_decode(idr->slots[id]);
 }
 
 void *idr_get_next(struct idr *idr, int *nextid) {
@@ -549,7 +535,7 @@ void *idr_get_next(struct idr *idr, int *nextid) {
     for (int i = *nextid; i < idr->cap; i++) {
         if (idr->slots[i]) {
             *nextid = i;
-            return idr->slots[i] == (void *)1 ? NULL : idr->slots[i];
+            return idr_decode(idr->slots[i]);
         }
     }
     return NULL;
@@ -618,16 +604,18 @@ void kthread_unpark(struct task_struct *k) {
     k->woken = true;
 }
 
+static void run_kthread(struct task_struct *kt) {
+    g_current_kthread = kt;
+    dde_fiber_switch(&g_main_sp, kt->sp);
+    g_current_kthread = NULL;
+}
+
 int kthread_stop(struct task_struct *k) {
     if (!k) return 0;
     k->should_stop = true;
     k->parked = false;
     k->woken = true;
-    for (int i = 0; i < 64 && k->running; i++) {
-        g_current_kthread = k;
-        dde_fiber_switch(&g_main_sp, k->sp);
-        g_current_kthread = NULL;
-    }
+    for (int i = 0; i < 64 && k->running; i++) run_kthread(k);
     for (int i = 0; i < g_num_kthreads; i++) {
         if (g_kthreads[i] == k) g_kthreads[i] = NULL;
     }
@@ -669,12 +657,8 @@ void put_page(struct page *page) {
 /* DMA (UEFI x86_64 identity-mapped physical == virtual) */
 void *dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle, gfp_t gfp) {
     (void)dev; (void)gfp;
-    if (!g_ops || !g_ops->alloc_pages) return NULL;
-    size_t npages = DIV_ROUND_UP(size, PAGE_SIZE);
-    if (npages == 0) npages = 1;
-    void *mem = g_ops->alloc_pages(g_ops->ctx, npages);
+    void *mem = alloc_pages_exact(size, GFP_KERNEL | __GFP_ZERO);
     if (!mem) return NULL;
-    memset(mem, 0, npages * PAGE_SIZE);
     if (dma_handle) *dma_handle = (dma_addr_t)(uintptr_t)mem;
     wmb();
     return mem;
@@ -682,10 +666,7 @@ void *dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle
 
 void dma_free_coherent(struct device *dev, size_t size, void *cpu_addr, dma_addr_t dma_handle) {
     (void)dev; (void)dma_handle;
-    if (!cpu_addr || !g_ops || !g_ops->free_pages) return;
-    size_t npages = DIV_ROUND_UP(size, PAGE_SIZE);
-    if (npages == 0) npages = 1;
-    g_ops->free_pages(g_ops->ctx, cpu_addr, npages);
+    free_pages_exact(cpu_addr, size);
 }
 
 dma_addr_t dma_map_single(struct device *dev, void *ptr, size_t size, enum dma_data_direction dir) {
@@ -906,62 +887,40 @@ void pci_iounmap(struct pci_dev *pdev, void __iomem *addr) {
     (void)addr;
 }
 
-int pci_read_config_byte(const struct pci_dev *dev, int where, u8 *val) {
-    if (!g_ops || !g_ops->pci_read_cfg || !dev) { *val = 0; return -ENODEV; }
-    *val = (u8)g_ops->pci_read_cfg(dev->uefi_pci_handle, (u32)where, 1);
+static int pci_cfg_read(const struct pci_dev *dev, int where, u32 width, u32 *out) {
+    if (!g_ops || !g_ops->pci_read_cfg || !dev) { *out = 0; return -ENODEV; }
+    *out = g_ops->pci_read_cfg(dev->uefi_pci_handle, (u32)where, width);
     return 0;
+}
+
+static int pci_cfg_write(const struct pci_dev *dev, int where, u32 width, u32 val) {
+    if (!g_ops || !g_ops->pci_write_cfg || !dev) return -ENODEV;
+    g_ops->pci_write_cfg(dev->uefi_pci_handle, (u32)where, width, val);
+    return 0;
+}
+
+int pci_read_config_byte(const struct pci_dev *dev, int where, u8 *val) {
+    u32 v; int rc = pci_cfg_read(dev, where, 1, &v); *val = (u8)v; return rc;
 }
 int pci_read_config_word(const struct pci_dev *dev, int where, u16 *val) {
-    if (!g_ops || !g_ops->pci_read_cfg || !dev) { *val = 0; return -ENODEV; }
-    *val = (u16)g_ops->pci_read_cfg(dev->uefi_pci_handle, (u32)where, 2);
-    return 0;
+    u32 v; int rc = pci_cfg_read(dev, where, 2, &v); *val = (u16)v; return rc;
 }
 int pci_read_config_dword(const struct pci_dev *dev, int where, u32 *val) {
-    if (!g_ops || !g_ops->pci_read_cfg || !dev) { *val = 0; return -ENODEV; }
-    *val = g_ops->pci_read_cfg(dev->uefi_pci_handle, (u32)where, 4);
-    return 0;
+    return pci_cfg_read(dev, where, 4, val);
 }
 int pci_write_config_byte(const struct pci_dev *dev, int where, u8 val) {
-    if (!g_ops || !g_ops->pci_write_cfg || !dev) return -ENODEV;
-    g_ops->pci_write_cfg(dev->uefi_pci_handle, (u32)where, 1, val);
-    return 0;
+    return pci_cfg_write(dev, where, 1, val);
 }
 int pci_write_config_word(const struct pci_dev *dev, int where, u16 val) {
-    if (!g_ops || !g_ops->pci_write_cfg || !dev) return -ENODEV;
-    g_ops->pci_write_cfg(dev->uefi_pci_handle, (u32)where, 2, val);
-    return 0;
+    return pci_cfg_write(dev, where, 2, val);
 }
 int pci_write_config_dword(const struct pci_dev *dev, int where, u32 val) {
-    if (!g_ops || !g_ops->pci_write_cfg || !dev) return -ENODEV;
-    g_ops->pci_write_cfg(dev->uefi_pci_handle, (u32)where, 4, val);
-    return 0;
+    return pci_cfg_write(dev, where, 4, val);
 }
 
-int pci_find_next_capability(struct pci_dev *dev, u8 pos, int cap) {
-    u8 next = 0;
-    int ttl = 48;
-    if (pos < 0x40) return 0;
-    pci_read_config_byte(dev, pos + 1, &next);
-    pos = next & 0xfc;
-    while (pos >= 0x40 && ttl-- > 0) {
-        u8 id = 0;
-        pci_read_config_byte(dev, pos, &id);
-        if (id == (u8)cap) return pos;
-        pci_read_config_byte(dev, pos + 1, &next);
-        pos = next & 0xfc;
-    }
-    return 0;
-}
-
-int pci_find_capability(struct pci_dev *dev, int cap) {
-    u16 status = 0;
-    pci_read_config_word(dev, PCI_STATUS, &status);
-    if (!(status & 0x10)) return 0;
-    u8 pos = 0;
-    pci_read_config_byte(dev, PCI_CAPABILITY_LIST, &pos);
+static int pci_walk_cap(struct pci_dev *dev, u8 pos, int cap) {
     pos &= 0xfc;
-    int ttl = 48;
-    while (pos >= 0x40 && ttl-- > 0) {
+    for (int ttl = 48; pos >= 0x40 && ttl-- > 0; ) {
         u8 id = 0, next = 0;
         pci_read_config_byte(dev, pos, &id);
         if (id == (u8)cap) return pos;
@@ -969,6 +928,22 @@ int pci_find_capability(struct pci_dev *dev, int cap) {
         pos = next & 0xfc;
     }
     return 0;
+}
+
+int pci_find_next_capability(struct pci_dev *dev, u8 pos, int cap) {
+    u8 next = 0;
+    if (pos < 0x40) return 0;
+    pci_read_config_byte(dev, pos + 1, &next);
+    return pci_walk_cap(dev, next, cap);
+}
+
+int pci_find_capability(struct pci_dev *dev, int cap) {
+    u16 status = 0;
+    u8 pos = 0;
+    pci_read_config_word(dev, PCI_STATUS, &status);
+    if (!(status & 0x10)) return 0;
+    pci_read_config_byte(dev, PCI_CAPABILITY_LIST, &pos);
+    return pci_walk_cap(dev, pos, cap);
 }
 
 int pci_set_mwi(struct pci_dev *dev) { (void)dev; return 0; }
@@ -1022,16 +997,23 @@ void free_irq(unsigned int irq, void *dev_id) {
     }
 }
 
-void synchronize_irq(unsigned int irq) { (void)irq; }
-void disable_irq(unsigned int irq) {
+static void irq_set_disabled(unsigned int irq, bool disabled) {
     for (int i = 0; i < MAX_IRQ_SLOTS; i++) {
-        if (g_irqs[i].used && g_irqs[i].irq == irq) g_irqs[i].disabled = true;
+        if (g_irqs[i].used && g_irqs[i].irq == irq) g_irqs[i].disabled = disabled;
     }
 }
-void enable_irq(unsigned int irq) {
-    for (int i = 0; i < MAX_IRQ_SLOTS; i++) {
-        if (g_irqs[i].used && g_irqs[i].irq == irq) g_irqs[i].disabled = false;
+
+void synchronize_irq(unsigned int irq) { (void)irq; }
+void disable_irq(unsigned int irq) { irq_set_disabled(irq, true); }
+void enable_irq(unsigned int irq)  { irq_set_disabled(irq, false); }
+
+static void tasklet_register(struct tasklet_struct *t) {
+    t->scheduled = false;
+    t->enabled = true;
+    for (int i = 0; i < g_num_tasklets; i++) {
+        if (g_tasklets[i] == t) return;
     }
+    if (g_num_tasklets < MAX_TASKLETS) g_tasklets[g_num_tasklets++] = t;
 }
 
 void tasklet_init(struct tasklet_struct *t, void (*func)(unsigned long), unsigned long data) {
@@ -1040,12 +1022,7 @@ void tasklet_init(struct tasklet_struct *t, void (*func)(unsigned long), unsigne
     t->callback = NULL;
     t->data = data;
     t->use_callback = false;
-    t->scheduled = false;
-    t->enabled = true;
-    for (int i = 0; i < g_num_tasklets; i++) {
-        if (g_tasklets[i] == t) return;
-    }
-    if (g_num_tasklets < MAX_TASKLETS) g_tasklets[g_num_tasklets++] = t;
+    tasklet_register(t);
 }
 
 void tasklet_setup(struct tasklet_struct *t, void (*callback)(struct tasklet_struct *t)) {
@@ -1054,12 +1031,7 @@ void tasklet_setup(struct tasklet_struct *t, void (*callback)(struct tasklet_str
     t->callback = callback;
     t->data = 0;
     t->use_callback = true;
-    t->scheduled = false;
-    t->enabled = true;
-    for (int i = 0; i < g_num_tasklets; i++) {
-        if (g_tasklets[i] == t) return;
-    }
-    if (g_num_tasklets < MAX_TASKLETS) g_tasklets[g_num_tasklets++] = t;
+    tasklet_register(t);
 }
 
 void tasklet_schedule(struct tasklet_struct *t) {
@@ -1107,29 +1079,34 @@ void __iomem * const *pcim_iomap_table(struct pci_dev *pdev) {
     return g_pcim_iomap;
 }
 
+static void skb_list_insert(struct sk_buff *newsk, struct sk_buff *prev,
+                            struct sk_buff *next, struct sk_buff_head *list) {
+    newsk->next = next;
+    newsk->prev = prev;
+    next->prev = prev->next = newsk;
+    list->qlen++;
+}
+
+static struct sk_buff *skb_list_unlink(struct sk_buff *skb, struct sk_buff_head *list) {
+    skb->prev->next = skb->next;
+    skb->next->prev = skb->prev;
+    skb->next = skb->prev = NULL;
+    list->qlen--;
+    return skb;
+}
+
 void skb_queue_head_init(struct sk_buff_head *list) {
-    list->next = (struct sk_buff *)list;
-    list->prev = (struct sk_buff *)list;
+    list->next = list->prev = (struct sk_buff *)list;
     list->qlen = 0;
     spin_lock_init(&list->lock);
 }
 
 void __skb_queue_tail(struct sk_buff_head *list, struct sk_buff *newsk) {
-    struct sk_buff *prev = list->prev;
-    newsk->next = (struct sk_buff *)list;
-    newsk->prev = prev;
-    prev->next = newsk;
-    list->prev = newsk;
-    list->qlen++;
+    skb_list_insert(newsk, list->prev, (struct sk_buff *)list, list);
 }
 
 void __skb_queue_head(struct sk_buff_head *list, struct sk_buff *newsk) {
-    struct sk_buff *next = list->next;
-    newsk->next = next;
-    newsk->prev = (struct sk_buff *)list;
-    next->prev = newsk;
-    list->next = newsk;
-    list->qlen++;
+    skb_list_insert(newsk, (struct sk_buff *)list, list->next, list);
 }
 
 void skb_queue_tail(struct sk_buff_head *list, struct sk_buff *newsk) {
@@ -1137,13 +1114,7 @@ void skb_queue_tail(struct sk_buff_head *list, struct sk_buff *newsk) {
 }
 
 struct sk_buff *__skb_dequeue(struct sk_buff_head *list) {
-    if (list->qlen == 0) return NULL;
-    struct sk_buff *skb = list->next;
-    list->next = skb->next;
-    skb->next->prev = (struct sk_buff *)list;
-    skb->next = skb->prev = NULL;
-    list->qlen--;
-    return skb;
+    return list->qlen ? skb_list_unlink(list->next, list) : NULL;
 }
 
 struct sk_buff *skb_dequeue(struct sk_buff_head *list) {
@@ -1151,13 +1122,7 @@ struct sk_buff *skb_dequeue(struct sk_buff_head *list) {
 }
 
 struct sk_buff *skb_dequeue_tail(struct sk_buff_head *list) {
-    if (list->qlen == 0) return NULL;
-    struct sk_buff *skb = list->prev;
-    list->prev = skb->prev;
-    skb->prev->next = (struct sk_buff *)list;
-    skb->next = skb->prev = NULL;
-    list->qlen--;
-    return skb;
+    return list->qlen ? skb_list_unlink(list->prev, list) : NULL;
 }
 
 void skb_queue_purge(struct sk_buff_head *list) {
@@ -1168,22 +1133,24 @@ void skb_queue_purge(struct sk_buff_head *list) {
 /* --------------------------------------------------------------------------
  * sk_buff + net_device + NAPI
  * -------------------------------------------------------------------------- */
+struct sk_buff *build_skb(void *data, unsigned int frag_size) {
+    if (!data) return NULL;
+    struct sk_buff *skb = (struct sk_buff *)kzalloc(sizeof(*skb), GFP_ATOMIC);
+    if (!skb) return NULL;
+    skb->head = skb->data = skb->tail = (unsigned char *)data;
+    skb->end = (unsigned char *)data + frag_size;
+    skb->truesize = frag_size + (unsigned int)sizeof(*skb);
+    atomic_set(&skb->users, 1);
+    return skb;
+}
+
 struct sk_buff *__alloc_skb(unsigned int size, gfp_t gfp_mask, int flags, int node) {
     (void)flags; (void)node;
-    struct sk_buff *skb = (struct sk_buff *)kzalloc(sizeof(*skb), gfp_mask);
-    if (!skb) return NULL;
     unsigned int alloc_sz = ALIGN(size + 64, 64);
-    unsigned char *buf = (unsigned char *)kmalloc(alloc_sz, gfp_mask | __GFP_ZERO);
-    if (!buf) {
-        kfree(skb);
-        return NULL;
-    }
-    skb->head = buf;
-    skb->data = buf;
-    skb->tail = buf;
-    skb->end = buf + alloc_sz;
-    skb->truesize = alloc_sz + (unsigned int)sizeof(*skb);
-    atomic_set(&skb->users, 1);
+    void *buf = kmalloc(alloc_sz, gfp_mask | __GFP_ZERO);
+    if (!buf) return NULL;
+    struct sk_buff *skb = build_skb(buf, alloc_sz);
+    if (!skb) kfree(buf);
     return skb;
 }
 
@@ -1262,19 +1229,6 @@ bool skb_page_frag_refill(unsigned int sz, struct page_frag *pfrag, gfp_t gfp) {
     pfrag->offset = 0;
     pfrag->size = (u32)(PAGE_SIZE << order);
     return true;
-}
-
-struct sk_buff *build_skb(void *data, unsigned int frag_size) {
-    if (!data) return NULL;
-    struct sk_buff *skb = (struct sk_buff *)kzalloc(sizeof(*skb), GFP_ATOMIC);
-    if (!skb) return NULL;
-    skb->head = (unsigned char *)data;
-    skb->data = (unsigned char *)data;
-    skb->tail = (unsigned char *)data;
-    skb->end = (unsigned char *)data + frag_size;
-    skb->truesize = frag_size + (unsigned int)sizeof(*skb);
-    atomic_set(&skb->users, 1);
-    return skb;
 }
 
 void dev_kfree_skb(struct sk_buff *skb) {
@@ -1493,9 +1447,14 @@ bool napi_complete_done(struct napi_struct *n, int work_done) {
     return true;
 }
 
+static void deliver_rx_frame(const u8 *data, size_t len) {
+    if (!g_rx_interceptor || !g_rx_interceptor(data, len)) {
+        dde_host_deliver_rx(data, len);
+    }
+}
+
 int netif_receive_skb(struct sk_buff *skb) {
     if (!skb) return 0;
-    /* Reconstruct Ethernet header if eth_type_trans pulled it earlier. */
     const u8 *head_frame = skb->head + skb->mac_header;
     size_t hdr_diff = (size_t)(skb->data - head_frame);
     size_t linear_len = hdr_diff + skb_headlen(skb);
@@ -1503,11 +1462,8 @@ int netif_receive_skb(struct sk_buff *skb) {
     if (frame_len >= ETH_HLEN) {
         if (skb_is_nonlinear(skb) && frame_len <= 4096) {
             static u8 linear_buf[4096];
-            size_t pos = 0;
-            if (linear_len > 0 && linear_len <= sizeof(linear_buf)) {
-                memcpy(linear_buf, head_frame, linear_len);
-                pos = linear_len;
-            }
+            size_t pos = linear_len <= sizeof(linear_buf) ? linear_len : sizeof(linear_buf);
+            if (pos > 0) memcpy(linear_buf, head_frame, pos);
             for (unsigned short i = 0; i < skb->shinfo.nr_frags && pos < sizeof(linear_buf); i++) {
                 skb_frag_t *f = &skb->shinfo.frags[i];
                 size_t flen = skb_frag_size(f);
@@ -1517,13 +1473,9 @@ int netif_receive_skb(struct sk_buff *skb) {
                     pos += flen;
                 }
             }
-            if (!g_rx_interceptor || !g_rx_interceptor(linear_buf, pos)) {
-                dde_host_deliver_rx(linear_buf, pos);
-            }
+            deliver_rx_frame(linear_buf, pos);
         } else {
-            if (!g_rx_interceptor || !g_rx_interceptor(head_frame, frame_len)) {
-                dde_host_deliver_rx(head_frame, frame_len);
-            }
+            deliver_rx_frame(head_frame, frame_len);
         }
     }
     dev_kfree_skb(skb);
@@ -1608,35 +1560,18 @@ static const struct pci_device_id *match_pci_driver(struct pci_driver *drv, cons
     return NULL;
 }
 
-static int32_t dde_poll_impl(void) {
-    /* 1. Fire expired timers */
-    unsigned long now = dde_jiffies();
-    for (int i = 0; i < g_num_timers; i++) {
-        struct timer_list *t = g_timers[i];
-        if (t && t->active && time_after_eq(now, t->expires)) {
-            t->active = false;
-            if (t->function) t->function(t);
-        }
-    }
-
-    /* 2. Run queued work items */
-    flush_scheduled_work();
-
-    /* 3. Poll registered IRQ handlers (and wake threaded IRQ bottom-halves) */
+static void poll_irqs_and_tasklets(void) {
     for (int i = 0; i < MAX_IRQ_SLOTS; i++) {
-        if (g_irqs[i].used && !g_irqs[i].disabled) {
-            if (g_irqs[i].handler) {
-                irqreturn_t r = g_irqs[i].handler((int)g_irqs[i].irq, g_irqs[i].dev_id);
-                if (r == IRQ_WAKE_THREAD && g_irqs[i].thread_fn) {
-                    g_irqs[i].thread_fn((int)g_irqs[i].irq, g_irqs[i].dev_id);
-                }
-            } else if (g_irqs[i].thread_fn) {
+        if (!g_irqs[i].used || g_irqs[i].disabled) continue;
+        if (g_irqs[i].handler) {
+            irqreturn_t r = g_irqs[i].handler((int)g_irqs[i].irq, g_irqs[i].dev_id);
+            if (r == IRQ_WAKE_THREAD && g_irqs[i].thread_fn) {
                 g_irqs[i].thread_fn((int)g_irqs[i].irq, g_irqs[i].dev_id);
             }
+        } else if (g_irqs[i].thread_fn) {
+            g_irqs[i].thread_fn((int)g_irqs[i].irq, g_irqs[i].dev_id);
         }
     }
-
-    /* 3b. Run scheduled tasklets (used by mt792x_irq_tasklet, etc.) */
     for (int i = 0; i < g_num_tasklets; i++) {
         struct tasklet_struct *t = g_tasklets[i];
         if (t && t->enabled && t->scheduled) {
@@ -1645,24 +1580,29 @@ static int32_t dde_poll_impl(void) {
             else if (t->func) t->func(t->data);
         }
     }
+}
 
-    /* 4. Drain scheduled NAPI polls (and proactively poll enabled NAPIs) */
-    for (int i = 0; i < g_num_napis; i++) {
-        struct napi_struct *n = g_napis[i];
-        if (n && n->enabled && n->poll) {
-            n->poll(n, n->weight);
+static int32_t dde_poll_impl(void) {
+    unsigned long now = dde_jiffies();
+    for (int i = 0; i < g_num_timers; i++) {
+        struct timer_list *t = g_timers[i];
+        if (t && t->active && time_after_eq(now, t->expires)) {
+            t->active = false;
+            if (t->function) t->function(t);
         }
     }
-
-    /* 5. Step any runnable cooperative kthreads (e.g. mt76_worker) */
+    flush_scheduled_work();
+    poll_irqs_and_tasklets();
+    for (int i = 0; i < g_num_napis; i++) {
+        struct napi_struct *n = g_napis[i];
+        if (n && n->enabled && n->poll) n->poll(n, n->weight);
+    }
     if (!g_current_kthread) {
         for (int i = 0; i < g_num_kthreads; i++) {
             struct task_struct *kt = g_kthreads[i];
             if (kt && kt->running && kt->woken && !kt->parked) {
                 kt->woken = false;
-                g_current_kthread = kt;
-                dde_fiber_switch(&g_main_sp, kt->sp);
-                g_current_kthread = NULL;
+                run_kthread(kt);
             }
         }
     }
@@ -1696,8 +1636,7 @@ int32_t dde_core_raw_eth_tx(const uint8_t *data, size_t len) {
     return 0;
 }
 
-static int32_t dde_probe_pci_impl(const struct dde_pci_desc *desc) {
-    if (!desc) return -EINVAL;
+static void init_active_pdev(const struct dde_pci_desc *desc) {
     memset(&g_active_pdev, 0, sizeof(g_active_pdev));
     g_active_pdev.uefi_pci_handle = desc->pci_handle;
     g_active_pdev.vendor = desc->vendor;
@@ -1725,6 +1664,32 @@ static int32_t dde_probe_pci_impl(const struct dde_pci_desc *desc) {
         g_active_pdev.pcie_cap = (u8)pcie;
         g_active_pdev.is_pcie = true;
     }
+}
+
+static int bring_up_netdev(void) {
+    if (!g_active_netdev || !g_active_netdev->netdev_ops || !g_active_netdev->netdev_ops->ndo_open) {
+        return 0;
+    }
+    g_active_netdev->flags |= IFF_UP;
+    g_active_netdev->running = true;
+    int rc = g_active_netdev->netdev_ops->ndo_open(g_active_netdev);
+    if (rc != 0) {
+        printk("dde: ndo_open failed rc=%d\n", rc);
+        return rc;
+    }
+    if (g_active_netdev->netdev_ops->ndo_set_rx_mode) {
+        g_active_netdev->netdev_ops->ndo_set_rx_mode(g_active_netdev);
+    }
+    for (int p = 0; p < 2000 && !netif_carrier_ok(g_active_netdev); p++) {
+        dde_poll_impl();
+        udelay(1000);
+    }
+    return dde_post_probe_attach_sim80211(g_active_netdev->dev_addr);
+}
+
+static int32_t dde_probe_pci_impl(const struct dde_pci_desc *desc) {
+    if (!desc) return -EINVAL;
+    init_active_pdev(desc);
 
     for (int i = 0; i < g_num_pci_drivers; i++) {
         struct pci_driver *drv = g_pci_drivers[i];
@@ -1733,79 +1698,41 @@ static int32_t dde_probe_pci_impl(const struct dde_pci_desc *desc) {
 
         printk("dde: probing %04x:%04x with driver %s\n", desc->vendor, desc->device, drv->name ? drv->name : "?");
         int rc = drv->probe(&g_active_pdev, id);
-        if (rc != 0) {
-            printk("dde: probe failed rc=%d\n", rc);
-            return rc;
-        }
+        if (rc != 0) { printk("dde: probe failed rc=%d\n", rc); return rc; }
         g_active_drv = drv;
         g_probed = true;
 
-        if (g_active_netdev && g_active_netdev->netdev_ops && g_active_netdev->netdev_ops->ndo_open) {
-            g_active_netdev->flags |= IFF_UP;
-            g_active_netdev->running = true;
-            rc = g_active_netdev->netdev_ops->ndo_open(g_active_netdev);
-            if (rc != 0) {
-                printk("dde: ndo_open failed rc=%d\n", rc);
-                return rc;
-            }
-            if (g_active_netdev->netdev_ops->ndo_set_rx_mode) {
-                g_active_netdev->netdev_ops->ndo_set_rx_mode(g_active_netdev);
-            }
-            /* Pump initial link watchdog & workqueue until carrier comes up */
-            for (int p = 0; p < 2000 && !netif_carrier_ok(g_active_netdev); p++) {
-                dde_poll_impl();
-                udelay(1000);
-            }
-            if (dde_post_probe_attach_sim80211) {
-                rc = dde_post_probe_attach_sim80211(g_active_netdev->dev_addr);
-                if (rc != 0) return rc;
-            }
-        }
-        if (dde_mac80211_has_hw && dde_mac80211_has_hw()) {
+        rc = bring_up_netdev();
+        if (rc != 0) return rc;
+        if (dde_mac80211_has_hw()) {
             rc = dde_mac80211_open();
-            if (rc != 0) {
-                printk("dde: mac80211_open failed rc=%d\n", rc);
-                return rc;
-            }
-            return 0;
+            if (rc != 0) printk("dde: mac80211_open failed rc=%d\n", rc);
+            return rc;
         }
-        if (!g_active_netdev) {
-            printk("dde: probe registered neither net_device nor ieee80211_hw\n");
-            return -ENODEV;
-        }
-        return 0;
+        return g_active_netdev ? 0 : -ENODEV;
     }
     return -ENODEV;
 }
 
 static int32_t dde_tx_packet_impl(const uint8_t *data, size_t len) {
-    if (dde_mac80211_has_hw && dde_mac80211_has_hw()) {
-        return dde_mac80211_tx_eth(data, len);
-    }
-    return dde_core_raw_eth_tx(data, len);
+    return dde_mac80211_has_hw() ? dde_mac80211_tx_eth(data, len)
+                                 : dde_core_raw_eth_tx(data, len);
 }
 
 static int32_t dde_get_mac_impl(uint8_t out_mac[6]) {
-    if (dde_mac80211_has_hw && dde_mac80211_has_hw()) {
-        return dde_mac80211_get_mac(out_mac);
-    }
+    if (dde_mac80211_has_hw()) return dde_mac80211_get_mac(out_mac);
     if (!g_active_netdev || !out_mac) return -ENODEV;
     memcpy(out_mac, g_active_netdev->dev_addr, ETH_ALEN);
     return 0;
 }
 
 static int32_t dde_link_up_impl(void) {
-    if (dde_mac80211_has_hw && dde_mac80211_has_hw()) {
-        return dde_mac80211_link_up();
-    }
-    if (!g_active_netdev) return 0;
-    return netif_carrier_ok(g_active_netdev) ? 1 : 0;
+    if (dde_mac80211_has_hw()) return dde_mac80211_link_up();
+    return (g_active_netdev && netif_carrier_ok(g_active_netdev)) ? 1 : 0;
 }
 
 static void dde_shutdown_impl(void) {
-    if (dde_mac80211_has_hw && dde_mac80211_has_hw()) {
-        dde_mac80211_close();
-    }
+    if (dde_mac80211_has_hw()) dde_mac80211_close();
     g_rx_interceptor = NULL;
     if (g_active_netdev && g_active_netdev->running &&
         g_active_netdev->netdev_ops && g_active_netdev->netdev_ops->ndo_stop) {
@@ -1829,13 +1756,8 @@ __attribute__((visibility("default")))
 int32_t dde_module_entry(const struct dde_host_ops *ops, struct dde_driver_api *api) {
     if (!ops || !api || ops->abi_version != UEFI_DRIVERS_ABI_VERSION) return -EINVAL;
     g_ops = ops;
-    g_num_pci_drivers = 0;
-    g_num_timers = 0;
-    g_num_works = 0;
-    g_num_napis = 0;
-    g_num_tasklets = 0;
-    g_num_kthreads = 0;
-    g_num_tracked_pages = 0;
+    g_num_pci_drivers = g_num_timers = g_num_works = g_num_napis = 0;
+    g_num_tasklets = g_num_kthreads = g_num_tracked_pages = 0;
     g_current_kthread = NULL;
     g_rx_interceptor = NULL;
     (void)dde_jiffies();
@@ -1843,26 +1765,27 @@ int32_t dde_module_entry(const struct dde_host_ops *ops, struct dde_driver_api *
 
     bool ran_any = false;
     for (const dde_initcall_t *fn = __start_dde_initcalls; fn < __stop_dde_initcalls; fn++) {
-        if (*fn) {
-            ran_any = true;
-            int rc = (*fn)();
-            if (rc != 0) return rc;
-        }
+        if (!*fn) continue;
+        ran_any = true;
+        int rc = (*fn)();
+        if (rc != 0) return rc;
     }
     if (!ran_any) return -ENOENT;
 
-    api->abi_version = UEFI_DRIVERS_ABI_VERSION;
-    api->driver_count = (uint32_t)g_num_pci_drivers;
-    api->probe_pci = dde_probe_pci_impl;
-    api->poll = dde_poll_impl;
-    api->tx_packet = dde_tx_packet_impl;
-    api->get_mac = dde_get_mac_impl;
-    api->link_up = dde_link_up_impl;
-    api->shutdown = dde_shutdown_impl;
-    api->is_wifi = dde_is_wifi_module() ? 1u : 0u;
-    api->wifi_scan = dde_mac80211_scan;
-    api->wifi_connect = dde_mac80211_connect;
-    api->wifi_disconnect = dde_mac80211_disconnect;
-    api->wifi_status = dde_mac80211_status;
+    *api = (struct dde_driver_api){
+        .abi_version = UEFI_DRIVERS_ABI_VERSION,
+        .driver_count = (uint32_t)g_num_pci_drivers,
+        .probe_pci = dde_probe_pci_impl,
+        .poll = dde_poll_impl,
+        .tx_packet = dde_tx_packet_impl,
+        .get_mac = dde_get_mac_impl,
+        .link_up = dde_link_up_impl,
+        .shutdown = dde_shutdown_impl,
+        .is_wifi = dde_is_wifi_module() ? 1u : 0u,
+        .wifi_scan = dde_mac80211_scan,
+        .wifi_connect = dde_mac80211_connect,
+        .wifi_disconnect = dde_mac80211_disconnect,
+        .wifi_status = dde_mac80211_status,
+    };
     return 0;
 }

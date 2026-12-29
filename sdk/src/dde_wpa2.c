@@ -10,6 +10,22 @@ static void wpa_memset(void *d, uint8_t v, size_t n) {
     uint8_t *dp = (uint8_t *)d;
     while (n--) *dp++ = v;
 }
+static int wpa_memcmp(const uint8_t *a, const uint8_t *b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (a[i] != b[i]) return (int)a[i] - (int)b[i];
+    }
+    return 0;
+}
+static void put_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)(v);
+}
+static void xor_be64(uint8_t dst[8], const uint8_t src[8], uint64_t t) {
+    for (int k = 0; k < 8; k++) dst[k] = src[k] ^ (uint8_t)(t >> (56 - k * 8));
+}
+
 static int wpa_memcmp_ct(const uint8_t *a, const uint8_t *b, size_t n) {
     uint8_t diff = 0;
     for (size_t i = 0; i < n; i++) diff |= (uint8_t)(a[i] ^ b[i]);
@@ -90,12 +106,7 @@ static void sha1_final(struct sha1_ctx *ctx, uint8_t out[20]) {
     uint8_t len_be[8];
     for (int i = 0; i < 8; i++) len_be[i] = (uint8_t)(bits >> (56 - i * 8));
     sha1_update(ctx, len_be, 8);
-    for (int i = 0; i < 5; i++) {
-        out[i * 4]     = (uint8_t)(ctx->state[i] >> 24);
-        out[i * 4 + 1] = (uint8_t)(ctx->state[i] >> 16);
-        out[i * 4 + 2] = (uint8_t)(ctx->state[i] >> 8);
-        out[i * 4 + 3] = (uint8_t)(ctx->state[i]);
-    }
+    for (int i = 0; i < 5; i++) put_be32(out + i * 4, ctx->state[i]);
 }
 
 void dde_sha1(const uint8_t *data, size_t len, uint8_t out[20]) {
@@ -142,10 +153,7 @@ void dde_pbkdf2_sha1(const uint8_t *pass, size_t pass_len,
     while (pos < out_len) {
         size_t slen = ssid_len > 60 ? 60 : ssid_len;
         wpa_memcpy(salt_blk, ssid, slen);
-        salt_blk[slen]     = (uint8_t)(block_idx >> 24);
-        salt_blk[slen + 1] = (uint8_t)(block_idx >> 16);
-        salt_blk[slen + 2] = (uint8_t)(block_idx >> 8);
-        salt_blk[slen + 3] = (uint8_t)(block_idx);
+        put_be32(salt_blk + slen, block_idx);
 
         uint8_t u[20], t[20];
         dde_hmac_sha1(pass, pass_len, salt_blk, slen + 4, u);
@@ -162,18 +170,10 @@ void dde_pbkdf2_sha1(const uint8_t *pass, size_t pass_len,
     }
 }
 
-static int mac_cmp(const uint8_t a[6], const uint8_t b[6]) {
-    for (int i = 0; i < 6; i++) {
-        if (a[i] != b[i]) return (int)a[i] - (int)b[i];
-    }
-    return 0;
-}
-
-static int nonce_cmp(const uint8_t a[32], const uint8_t b[32]) {
-    for (int i = 0; i < 32; i++) {
-        if (a[i] != b[i]) return (int)a[i] - (int)b[i];
-    }
-    return 0;
+static void copy_sorted_pair(uint8_t *dst, const uint8_t *a, const uint8_t *b, size_t n) {
+    bool a_first = wpa_memcmp(a, b, n) < 0;
+    wpa_memcpy(dst,     a_first ? a : b, n);
+    wpa_memcpy(dst + n, a_first ? b : a, n);
 }
 
 void dde_wpa2_derive_ptk(const uint8_t pmk[32],
@@ -186,21 +186,8 @@ void dde_wpa2_derive_ptk(const uint8_t pmk[32],
     wpa_memcpy(msg, label, 22);
     msg[22] = 0x00;
 
-    uint8_t *ctx = msg + 23;
-    if (mac_cmp(aa, spa) < 0) {
-        wpa_memcpy(ctx, aa, 6);
-        wpa_memcpy(ctx + 6, spa, 6);
-    } else {
-        wpa_memcpy(ctx, spa, 6);
-        wpa_memcpy(ctx + 6, aa, 6);
-    }
-    if (nonce_cmp(anonce, snonce) < 0) {
-        wpa_memcpy(ctx + 12, anonce, 32);
-        wpa_memcpy(ctx + 44, snonce, 32);
-    } else {
-        wpa_memcpy(ctx + 12, snonce, 32);
-        wpa_memcpy(ctx + 44, anonce, 32);
-    }
+    copy_sorted_pair(msg + 23, aa, spa, 6);
+    copy_sorted_pair(msg + 35, anonce, snonce, 32);
 
     uint8_t tmp[60];
     for (uint8_t i = 0; i < 3; i++) {
@@ -347,10 +334,7 @@ bool dde_aes128_key_wrap(const uint8_t kek[16],
             wpa_memcpy(b, a, 8);
             wpa_memcpy(b + 8, out + i * 8, 8);
             dde_aes128_encrypt(kek, b, b);
-            uint64_t t = (uint64_t)(n * j + i);
-            for (int k = 0; k < 8; k++) {
-                a[k] = b[k] ^ (uint8_t)(t >> (56 - k * 8));
-            }
+            xor_be64(a, b, (uint64_t)(n * j + i));
             wpa_memcpy(out + i * 8, b + 8, 8);
         }
     }
@@ -370,10 +354,7 @@ bool dde_aes128_key_unwrap(const uint8_t kek[16],
     for (int j = 5; j >= 0; j--) {
         for (size_t i = n; i >= 1; i--) {
             uint8_t b[16];
-            uint64_t t = (uint64_t)(n * (size_t)j + i);
-            for (int k = 0; k < 8; k++) {
-                b[k] = a[k] ^ (uint8_t)(t >> (56 - k * 8));
-            }
+            xor_be64(b, a, (uint64_t)(n * (size_t)j + i));
             wpa_memcpy(b + 8, out + (i - 1) * 8, 8);
             dde_aes128_decrypt(kek, b, b);
             wpa_memcpy(a, b, 8);
@@ -410,6 +391,11 @@ static void ccmp_build_nonce_and_aad(const uint8_t hdr[24], uint64_t pn,
     aad[21] = 0x00;
 }
 
+static void ccmp_cbc_step(const uint8_t tk[16], uint8_t x[16], uint8_t b[16]) {
+    for (int i = 0; i < 16; i++) b[i] ^= x[i];
+    dde_aes128_encrypt(tk, b, x);
+}
+
 static void ccmp_cbc_mac(const uint8_t tk[16], const uint8_t nonce[13],
                          const uint8_t aad[22], const uint8_t *plain, size_t len,
                          uint8_t mic[8]) {
@@ -423,23 +409,20 @@ static void ccmp_cbc_mac(const uint8_t tk[16], const uint8_t nonce[13],
 
     /* AAD blocks: 2B length (22 = 0x0016) + 22B AAD = 24B -> 2 padded 16B blocks */
     wpa_memset(b, 0, 16);
-    b[0] = 0x00; b[1] = 22u;
+    b[1] = 22u;
     wpa_memcpy(b + 2, aad, 14);
-    for (int i = 0; i < 16; i++) b[i] ^= x[i];
-    dde_aes128_encrypt(tk, b, x);
+    ccmp_cbc_step(tk, x, b);
 
     wpa_memset(b, 0, 16);
     wpa_memcpy(b, aad + 14, 8);
-    for (int i = 0; i < 16; i++) b[i] ^= x[i];
-    dde_aes128_encrypt(tk, b, x);
+    ccmp_cbc_step(tk, x, b);
 
     /* Plaintext blocks */
     for (size_t off = 0; off < len; off += 16) {
         wpa_memset(b, 0, 16);
         size_t chunk = (len - off > 16) ? 16 : (len - off);
         wpa_memcpy(b, plain + off, chunk);
-        for (int i = 0; i < 16; i++) b[i] ^= x[i];
-        dde_aes128_encrypt(tk, b, x);
+        ccmp_cbc_step(tk, x, b);
     }
     wpa_memcpy(mic, x, 8);
 }
