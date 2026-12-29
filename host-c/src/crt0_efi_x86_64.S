@@ -61,3 +61,5 @@ _start:
     .long 12    /* Block Size (header 8B + two 2B absolute entries) */
     .word 0     /* IMAGE_REL_BASED_ABSOLUTE */
     .word 0     /* IMAGE_REL_BASED_ABSOLUTE (padding) */
+
+.section .note.GNU-stack,"",@progbits

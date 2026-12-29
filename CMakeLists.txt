@@ -23,8 +23,8 @@ option(UEFI_DRIVERS_BUILD_BENCHMARKS "Build QEMU L2/SNP/TCP benchmark tools" ON)
 set(UEFI_DRIVERS_BUILD_RUST "AUTO" CACHE STRING
     "Build thin no_std Rust FFI wrapper & smoltcp examples: AUTO, ON, or OFF")
 set_property(CACHE UEFI_DRIVERS_BUILD_RUST PROPERTY STRINGS AUTO ON OFF)
-set(UEFI_DRIVERS_COFF_CC "" CACHE FILEPATH
-    "Optional COFF C compiler (clang or x86_64-w64-mingw32-gcc) for Rust build.rs")
+set(UEFI_DRIVERS_COFF_CC "" CACHE STRING
+    "Optional COFF C compiler name or path (clang or x86_64-w64-mingw32-gcc) for Rust build.rs")
 set(UEFI_DRIVERS_QEMU_ACCEL "" CACHE STRING
     "Optional QEMU accelerator override ('kvm' or 'tcg'; auto-detected if empty)")
 

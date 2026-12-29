@@ -34,3 +34,5 @@ dde_fiber_trampoline:
 1:  hlt
     jmp 1b
 .size dde_fiber_trampoline, .-dde_fiber_trampoline
+
+.section .note.GNU-stack,"",@progbits
