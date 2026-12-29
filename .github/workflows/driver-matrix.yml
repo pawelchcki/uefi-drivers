@@ -96,14 +96,14 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload built .udrv driver artifacts (GCC)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: uefi-drivers-udrv-gcc
           path: sdk/build-gcc/*.udrv
           if-no-files-found: error
 
       - name: Upload built .udrv driver artifacts (Clang)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: uefi-drivers-udrv-clang
           path: sdk/build-clang/*.udrv
