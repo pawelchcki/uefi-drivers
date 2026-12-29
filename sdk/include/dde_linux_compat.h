@@ -13,11 +13,11 @@
 typedef uint8_t   u8,  __u8,  u_int8_t;
 typedef uint16_t  u16, __u16, u_int16_t;
 typedef uint32_t  u32, __u32, u_int32_t;
-typedef unsigned long long u64, __u64, u_int64_t;
+typedef uint64_t  u64, __u64, u_int64_t;
 typedef int8_t    s8,  __s8;
 typedef int16_t   s16, __s16;
 typedef int32_t   s32, __s32;
-typedef long long s64, __s64;
+typedef int64_t   s64, __s64;
 typedef int64_t   off_t;
 typedef char     *caddr_t;
 
@@ -113,6 +113,11 @@ typedef int32_t   pid_t;
 #define PAGE_SIZE           (1UL << PAGE_SHIFT)
 #endif
 #define PAGE_MASK           (~(PAGE_SIZE - 1))
+#define PAGE_ALIGN(addr)    ALIGN(addr, PAGE_SIZE)
+#define offset_in_page(p)   ((unsigned long)(p) & ~PAGE_MASK)
+#define __KERNEL_DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
+#define data_race(expr)     (expr)
+#define cpu_relax()         __asm__ __volatile__("pause" ::: "memory")
 #define L1_CACHE_BYTES      64
 #define L1_CACHE_ALIGN(x)   ALIGN(x, L1_CACHE_BYTES)
 #define SMP_CACHE_BYTES     64
@@ -160,6 +165,16 @@ typedef int32_t   pid_t;
 #ifndef FALSE
 #define FALSE 0
 #endif
+#define __TRAILING_OVERLAP(TYPE, NAME, FAM, ATTRS, MEMBERS) \
+    union { \
+        TYPE NAME; \
+        struct { \
+            unsigned char __offset_to_##NAME[offsetof(TYPE, FAM)]; \
+            MEMBERS \
+        } ATTRS; \
+    } ATTRS
+#define TRAILING_OVERLAP(TYPE, NAME, FAM, MEMBERS) \
+    __TRAILING_OVERLAP(TYPE, NAME, FAM, , MEMBERS)
 #ifndef static_assert
 #define static_assert(expr, ...) _Static_assert(expr, #expr)
 #endif
@@ -207,6 +222,9 @@ typedef int32_t   pid_t;
 #define ECOMM       70
 #define EPROTO      71
 #define EMSGSIZE    90
+#define EUNATCH     49
+#define EOVERFLOW   75
+#define EPROTONOSUPPORT 93
 #define EOPNOTSUPP  95
 #define ENOMEDIUM   123
 #define ERFKILL     132
@@ -253,6 +271,13 @@ static inline int PTR_ERR_OR_ZERO(const void *ptr) {
 #define sizeof_field(TYPE, MEMBER) sizeof((((TYPE *)0)->MEMBER))
 #define flex_array_size(p, member, count) (sizeof((p)->member[0]) * (count))
 #define BITS_PER_TYPE(type) (sizeof(type) * BITS_PER_BYTE)
+#define SZ_1K   0x00000400
+#define SZ_2K   0x00000800
+#define SZ_4K   0x00001000
+#define SZ_8K   0x00002000
+#define SZ_16K  0x00004000
+#define SZ_32K  0x00008000
+#define SZ_64K  0x00010000
 
 #define ALIGN(x, a)         (((x) + ((typeof(x))(a) - 1)) & ~((typeof(x))(a) - 1))
 #define ALIGN_DOWN(x, a)    ((x) & ~((typeof(x))(a) - 1))
@@ -260,6 +285,7 @@ static inline int PTR_ERR_OR_ZERO(const void *ptr) {
 #define IS_ALIGNED(x, a)    (((x) & ((typeof(x))(a) - 1)) == 0)
 #define DIV_ROUND_UP(n, d)  (((n) + (d) - 1) / (d))
 #define DIV_ROUND_DOWN_ULL(ll, d) ((unsigned long long)(ll) / (d))
+#define DIV_ROUND_UP_ULL(ll, d) DIV_ROUND_UP((unsigned long long)(ll), (unsigned long long)(d))
 #define DIV_ROUND_CLOSEST(x, d) (((x) + ((d) / 2)) / (d))
 #define round_up(x, y)      ((((x) - 1) | ((typeof(x))(y) - 1)) + 1)
 #define round_down(x, y)    ((x) & ~((typeof(x))(y) - 1))
@@ -334,6 +360,38 @@ static inline unsigned long rounddown_pow_of_two(unsigned long n) {
     if (n == 0) return 0;
     return 1UL << (63 - __builtin_clzl(n));
 }
+static inline unsigned int num_online_cpus(void) { return 1; }
+static inline unsigned int num_possible_cpus(void) { return 1; }
+static inline unsigned int smp_processor_id(void) { return 0; }
+static inline unsigned int raw_smp_processor_id(void) { return 0; }
+#define nr_cpu_ids 1U
+#define for_each_online_cpu(cpu) for ((cpu) = 0; (cpu) < 1; (cpu)++)
+#define for_each_online_cpu_wrap(cpu, start) for ((cpu) = 0; (cpu) < 1; (cpu)++)
+#define for_each_possible_cpu(cpu) for ((cpu) = 0; (cpu) < 1; (cpu)++)
+struct hlist_node;
+struct module;
+enum cpuhp_state { CPUHP_INVALID = -1, CPUHP_VIRT_NET_DEAD = 100, CPUHP_AP_ONLINE_DYN = 200 };
+static inline int cpuhp_setup_state_multi(enum cpuhp_state state, const char *name,
+                                          int (*startup)(unsigned int cpu, struct hlist_node *node),
+                                          int (*teardown)(unsigned int cpu, struct hlist_node *node)) {
+    (void)name; (void)startup; (void)teardown;
+    return (state == CPUHP_AP_ONLINE_DYN) ? 200 : 0;
+}
+static inline void cpuhp_remove_multi_state(enum cpuhp_state state) { (void)state; }
+static inline int cpuhp_state_add_instance_nocalls(enum cpuhp_state state, struct hlist_node *node) { (void)state; (void)node; return 0; }
+static inline int cpuhp_state_remove_instance_nocalls(enum cpuhp_state state, struct hlist_node *node) { (void)state; (void)node; return 0; }
+static inline void cpus_read_lock(void) {}
+static inline void cpus_read_unlock(void) {}
+#define alloc_percpu(type) ((typeof(type) __percpu *)kzalloc(sizeof(type), GFP_KERNEL))
+#define free_percpu(ptr) kfree(ptr)
+#define per_cpu_ptr(ptr, cpu) ((void)(cpu), (ptr))
+#define __this_cpu_add(pcp, val) do { (pcp) += (val); } while (0)
+#define __this_cpu_inc(pcp) do { (pcp)++; } while (0)
+static inline void get_random_bytes(void *buf, size_t len) {
+    u8 *p = (u8 *)buf;
+    static u32 seed = 0x52540011u;
+    while (len--) { seed = seed * 1664525u + 1013904223u; *p++ = (u8)(seed >> 24); }
+}
 static inline int fls(unsigned int x) { return x ? 32 - __builtin_clz(x) : 0; }
 static inline unsigned long __fls(unsigned long word) { return 63 - (unsigned long)__builtin_clzl(word); }
 static inline int ffs(int x) { return __builtin_ffs(x); }
@@ -379,7 +437,12 @@ static inline u64 div_u64_rem(u64 dividend, u32 divisor, u32 *remainder) {
     return dividend / divisor;
 }
 static inline s64 div_s64(s64 dividend, s32 divisor) { return dividend / divisor; }
+static inline s64 div_s64_rem(s64 dividend, s32 divisor, s32 *remainder) {
+    *remainder = (s32)(dividend % divisor);
+    return dividend / divisor;
+}
 static inline u64 div64_u64(u64 dividend, u64 divisor) { return dividend / divisor; }
+static inline s64 div64_s64(s64 dividend, s64 divisor) { return dividend / divisor; }
 #define do_div(n, base) ({ \
     u32 __base = (u32)(base); \
     u32 __rem = (u32)((u64)(n) % __base); \
@@ -482,6 +545,8 @@ static inline unsigned long find_last_bit(const unsigned long *addr, unsigned lo
     for ((bit) = find_next_bit((addr), (size), 0); (bit) < (size); (bit) = find_next_bit((addr), (size), (bit) + 1))
 #define for_each_clear_bit(bit, addr, size) \
     for ((bit) = find_next_zero_bit((addr), (size), 0); (bit) < (size); (bit) = find_next_zero_bit((addr), (size), (bit) + 1))
+#define for_each_set_bit_from(bit, addr, size) \
+    for ((bit) = find_next_bit((addr), (size), (bit)); (bit) < (size); (bit) = find_next_bit((addr), (size), (bit) + 1))
 
 /* Byteorder (x86_64 is little-endian) */
 #ifndef __LITTLE_ENDIAN
@@ -497,6 +562,12 @@ static inline u64 swab64(u64 x) { return __builtin_bswap64(x); }
 
 #define cpu_to_le16(x)  ((__le16)(u16)(x))
 #define le16_to_cpu(x)  ((u16)(__le16)(x))
+#define __le16_to_cpu(x) le16_to_cpu(x)
+#define __cpu_to_le16(x) cpu_to_le16(x)
+#define __le32_to_cpu(x) le32_to_cpu(x)
+#define __cpu_to_le32(x) cpu_to_le32(x)
+#define __le64_to_cpu(x) le64_to_cpu(x)
+#define __cpu_to_le64(x) cpu_to_le64(x)
 #define cpu_to_le32(x)  ((__le32)(u32)(x))
 #define le32_to_cpu(x)  ((u32)(__le32)(x))
 #define cpu_to_le64(x)  ((__le64)(u64)(x))
@@ -517,6 +588,12 @@ static inline u64 swab64(u64 x) { return __builtin_bswap64(x); }
 #define __le16_to_cpup(p) le16_to_cpup(p)
 #define __le32_to_cpup(p) le32_to_cpup(p)
 #define __le64_to_cpup(p) le64_to_cpup(p)
+static inline void le16_to_cpus(__le16 *p) { (void)p; }
+static inline void le32_to_cpus(__le32 *p) { (void)p; }
+static inline void le64_to_cpus(__le64 *p) { (void)p; }
+static inline void cpu_to_le16s(u16 *p) { (void)p; }
+static inline void cpu_to_le32s(u32 *p) { (void)p; }
+static inline void cpu_to_le64s(u64 *p) { (void)p; }
 static inline void le16_add_cpu(__le16 *var, u16 val) { *var = cpu_to_le16(le16_to_cpu(*var) + val); }
 static inline void le32_add_cpu(__le32 *var, u32 val) { *var = cpu_to_le32(le32_to_cpu(*var) + val); }
 
@@ -539,6 +616,10 @@ static inline void le32_add_cpu(__le32 *var, u32 val) { *var = cpu_to_le32(le32_
 #define __be64_to_cpu(x) be64_to_cpu(x)
 #define be16_to_cpup(p) be16_to_cpu(*(const __be16 *)(p))
 #define be32_to_cpup(p) be32_to_cpu(*(const __be32 *)(p))
+static inline void cpu_to_be16s(u16 *p) { *p = swab16(*p); }
+static inline void cpu_to_be32s(u32 *p) { *p = swab32(*p); }
+static inline void be16_to_cpus(__be16 *p) { *p = swab16(*p); }
+static inline void be32_to_cpus(__be32 *p) { *p = swab32(*p); }
 #define htons(x)        cpu_to_be16(x)
 #define ntohs(x)        be16_to_cpu(x)
 #define htonl(x)        cpu_to_be32(x)
@@ -554,6 +635,8 @@ static inline void put_unaligned_le32(u32 v, void *p) { __builtin_memcpy(p, &v, 
 static inline void put_unaligned_le64(u64 v, void *p) { __builtin_memcpy(p, &v, 8); }
 static inline void put_unaligned_be16(u16 v, void *p) { u16 b = swab16(v); __builtin_memcpy(p, &b, 2); }
 static inline void put_unaligned_be32(u32 v, void *p) { u32 b = swab32(v); __builtin_memcpy(p, &b, 4); }
+#define get_unaligned(ptr) ({ typeof(*(ptr)) __v; __builtin_memcpy(&__v, (ptr), sizeof(__v)); __v; })
+#define put_unaligned(val, ptr) do { typeof(*(ptr)) __v = (val); __builtin_memcpy((ptr), &__v, sizeof(__v)); } while (0)
 
 #include "upstream_hdrs/bitfield.h"
 
@@ -566,6 +649,10 @@ static inline void put_unaligned_be32(u32 v, void *p) { u32 b = swab32(v); __bui
 #define smp_mb()    mb()
 #define smp_rmb()   barrier()
 #define smp_wmb()   barrier()
+#define virt_mb()   mb()
+#define virt_rmb()  rmb()
+#define virt_wmb()  wmb()
+#define virt_store_mb(var, value) do { WRITE_ONCE(var, value); mb(); } while (0)
 #define smp_mb__before_atomic() barrier()
 #define smp_mb__after_atomic()  barrier()
 #define smp_load_acquire(p)     ({ typeof(*(p)) __v = READ_ONCE(*(p)); barrier(); __v; })
@@ -573,6 +660,9 @@ static inline void put_unaligned_be32(u32 v, void *p) { u32 b = swab32(v); __bui
 #define mmiowb()    wmb()
 #define prefetch(x) __builtin_prefetch(x)
 #define prefetchw(x) __builtin_prefetch(x, 1)
+#define net_prefetch(x) prefetch(x)
+#define xchg(ptr, v) ({ typeof(*(ptr)) __old = *(ptr); *(ptr) = (v); __old; })
+#define cmpxchg(ptr, o, n) ({ typeof(*(ptr)) __old = *(ptr); if (__old == (o)) *(ptr) = (n); __old; })
 
 /* --------------------------------------------------------------------------
  * Atomic, spinlock, mutex, completion, waitqueue (single-core cooperative)
@@ -627,6 +717,10 @@ static inline s64 atomic64_inc_return(atomic64_t *v) { return ++v->counter; }
 static inline s64 atomic64_add_return(s64 i, atomic64_t *v) { return (v->counter += i); }
 
 typedef struct { int locked; } spinlock_t;
+typedef spinlock_t raw_spinlock_t;
+#define raw_spin_lock_init(l)  spin_lock_init(l)
+#define raw_spin_lock_irqsave(l, f) spin_lock_irqsave(l, f)
+#define raw_spin_unlock_irqrestore(l, f) spin_unlock_irqrestore(l, f)
 #define DEFINE_SPINLOCK(x) spinlock_t x = { 0 }
 #define spin_lock_init(l)  do { (l)->locked = 0; } while (0)
 #define spin_lock(l)       do { (l)->locked = 1; } while (0)
@@ -844,6 +938,14 @@ static inline size_t list_count_nodes(struct list_head *head) {
 struct hlist_node { struct hlist_node *next, **pprev; };
 struct hlist_head { struct hlist_node *first; };
 #define INIT_HLIST_HEAD(ptr) ((ptr)->first = NULL)
+#define list_for_each_entry_reverse(pos, head, member) \
+    for ((pos) = list_entry((head)->prev, typeof(*(pos)), member); \
+         &(pos)->member != (head); \
+         (pos) = list_entry((pos)->member.prev, typeof(*(pos)), member))
+
+#define HLIST_HEAD_INIT { .first = NULL }
+static inline void INIT_HLIST_NODE(struct hlist_node *h) { h->next = NULL; h->pprev = NULL; }
+static inline int hlist_empty(const struct hlist_head *h) { return !h->first; }
 static inline void hlist_add_head(struct hlist_node *n, struct hlist_head *h) {
     struct hlist_node *first = h->first;
     n->next = first;
@@ -860,6 +962,14 @@ static inline void hlist_del_init(struct hlist_node *n) {
         n->next = NULL;
         n->pprev = NULL;
     }
+}
+static inline void hlist_del(struct hlist_node *n) {
+    struct hlist_node *next = n->next;
+    struct hlist_node **pprev = n->pprev;
+    if (pprev) *pprev = next;
+    if (next) next->pprev = pprev;
+    n->next = NULL;
+    n->pprev = NULL;
 }
 #define hlist_entry(ptr, type, member) container_of(ptr, type, member)
 #define hlist_entry_safe(ptr, type, member) ({ typeof(ptr) ____ptr = (ptr); ____ptr ? hlist_entry(____ptr, type, member) : NULL; })
@@ -920,10 +1030,6 @@ static inline u32 get_random_u32_inclusive(u32 floor, u32 ceil) {
 }
 static inline u8 get_random_u8(void) { return (u8)get_random_u32(); }
 static inline u16 get_random_u16(void) { return (u16)get_random_u32(); }
-static inline void get_random_bytes(void *buf, size_t nbytes) {
-    u8 *p = (u8 *)buf;
-    for (size_t i = 0; i < nbytes; i++) p[i] = get_random_u8();
-}
 int   memcmp(const void *a, const void *b, size_t n);
 
 static inline int isdigit(int c) { return c >= '0' && c <= '9'; }
@@ -991,6 +1097,11 @@ static inline int kstrtou8(const char *s, unsigned int base, u8 *res) {
     if (!r) *res = (u8)v;
     return r;
 }
+static inline bool mem_is_zero(const void *s, size_t n) {
+    const u8 *p = (const u8 *)s;
+    while (n--) if (*p++) return false;
+    return true;
+}
 size_t strlen(const char *s);
 size_t strnlen(const char *s, size_t maxlen);
 int   strcmp(const char *a, const char *b);
@@ -1046,6 +1157,7 @@ struct va_format {
 #define pr_warn(fmt, ...)    printk(fmt, ##__VA_ARGS__)
 #define pr_notice(fmt, ...)  printk(fmt, ##__VA_ARGS__)
 #define pr_info(fmt, ...)    printk(fmt, ##__VA_ARGS__)
+#define pr_cont(fmt, ...)    printk(fmt, ##__VA_ARGS__)
 #define pr_debug(fmt, ...)   do { if (0) printk(fmt, ##__VA_ARGS__); } while (0)
 #define pr_info_once(fmt, ...) pr_info(fmt, ##__VA_ARGS__)
 #define pr_err_once(fmt, ...)  pr_err(fmt, ##__VA_ARGS__)
@@ -1076,13 +1188,26 @@ static inline void print_hex_dump(const char *level, const char *prefix_str, int
 #define __GFP_NOWARN    0x200u
 #define __GFP_COMP      0x400u
 #define __GFP_COLD      0x0u
+#define __GFP_HIGHMEM   0x0u
+#define __GFP_RETRY_MAYFAIL 0x0u
 
 void *kmalloc(size_t size, gfp_t flags);
 void *kzalloc(size_t size, gfp_t flags);
 void *kcalloc(size_t n, size_t size, gfp_t flags);
 void *kmalloc_array(size_t n, size_t size, gfp_t flags);
+static inline void *kmalloc_node(size_t size, gfp_t flags, int node) { (void)node; return kmalloc(size, flags); }
+static inline void *kzalloc_node(size_t size, gfp_t flags, int node) { (void)node; return kzalloc(size, flags); }
+static inline void *kcalloc_node(size_t n, size_t size, gfp_t flags, int node) { (void)node; return kcalloc(n, size, flags); }
+static inline void *kmalloc_array_node(size_t n, size_t size, gfp_t flags, int node) { (void)node; return kmalloc_array(n, size, flags); }
+static inline void *kvzalloc_node(size_t size, gfp_t flags, int node) { (void)node; return kzalloc(size, flags); }
+static inline void *kvcalloc_node(size_t n, size_t size, gfp_t flags, int node) { (void)node; return kcalloc(n, size, flags); }
+static inline void *vzalloc_node(unsigned long size, int node) { (void)node; return kzalloc((size_t)size, GFP_KERNEL); }
+struct device;
+static inline int dev_to_node(struct device *dev) { (void)dev; return NUMA_NO_NODE; }
 void *krealloc(const void *p, size_t new_size, gfp_t flags);
 void  kfree(const void *ptr);
+size_t ksize(const void *ptr);
+static inline size_t kmalloc_size_roundup(size_t size) { return ALIGN(size, 64); }
 void *vmalloc(unsigned long size);
 void *vzalloc(unsigned long size);
 void *kvcalloc(size_t n, size_t size, gfp_t flags);
@@ -1090,6 +1215,8 @@ void *kvzalloc(size_t size, gfp_t flags);
 void  vfree(const void *addr);
 void  kvfree(const void *addr);
 static inline void kfree_sensitive(const void *p) { kfree(p); }
+static inline void kfree_cleanup_ptr(void *p) { void **pp = (void **)p; if (*pp) kfree(*pp); }
+#define __free(name) __attribute__((__cleanup__(kfree_cleanup_ptr)))
 static inline void *kmemdup(const void *src, size_t len, gfp_t gfp) {
     void *p = kmalloc(len, gfp);
     if (p) memcpy(p, src, len);
@@ -1120,11 +1247,9 @@ static inline void *kmem_cache_zalloc(struct kmem_cache *s, gfp_t gfp) {
 static inline void kmem_cache_free(struct kmem_cache *s, void *x) { (void)s; kfree(x); }
 
 /* Single-core per-CPU stubs */
-typedef struct { unsigned long bits[1]; } cpumask_t;
-#define for_each_possible_cpu(cpu) for ((cpu) = 0; (cpu) < 1; (cpu)++)
-#define alloc_percpu(type) ((type *)kzalloc(sizeof(type), GFP_KERNEL))
-#define free_percpu(ptr) kfree(ptr)
-#define per_cpu_ptr(ptr, cpu) ((void)(cpu), (ptr))
+struct cpumask { unsigned long bits[1]; };
+typedef struct cpumask cpumask_t;
+typedef struct cpumask cpumask_var_t[1];
 #define this_cpu_ptr(ptr) (ptr)
 static inline int irq_set_affinity_hint(unsigned int irq, const cpumask_t *m) { (void)irq; (void)m; return 0; }
 static inline unsigned int get_order(unsigned long size) {
@@ -1139,20 +1264,43 @@ struct page_pool;
 struct page {
     void *virt_addr;
     unsigned int order;
+    unsigned long private;
     atomic_t _refcount;
     struct page_pool *pp;
 };
+struct page_frag {
+    struct page *page;
+    __u32 offset;
+    __u32 size;
+};
+static inline bool page_is_pfmemalloc(const struct page *page) { (void)page; return false; }
 
 struct page *alloc_pages(gfp_t gfp_mask, unsigned int order);
 #define alloc_page(gfp_mask) alloc_pages(gfp_mask, 0)
 static inline struct page *dev_alloc_pages(unsigned int order) {
     return alloc_pages(GFP_ATOMIC | __GFP_COMP, order);
 }
+static inline struct page *alloc_pages_node(int nid, gfp_t gfp_mask, unsigned int order) { (void)nid; return alloc_pages(gfp_mask, order); }
 static inline struct page *dev_alloc_page(void) { return dev_alloc_pages(0); }
 void __free_pages(struct page *page, unsigned int order);
 #define __free_page(page) __free_pages(page, 0)
+void *alloc_pages_exact(size_t size, gfp_t gfp_mask);
+void  free_pages_exact(void *virt, size_t size);
+static inline bool is_vmalloc_addr(const void *x) { (void)x; return false; }
+static inline bool xen_domain(void) { return false; }
+static inline void kmsan_handle_dma(phys_addr_t phys, size_t size, int dir) {
+    (void)phys; (void)size; (void)dir;
+}
 void put_page(struct page *page);
 void get_page(struct page *page);
+static inline int page_count(struct page *page) { return page ? atomic_read(&page->_refcount) : 0; }
+static inline void page_ref_add(struct page *page, int nr) { if (page) atomic_add(nr, &page->_refcount); }
+static inline void __page_frag_cache_drain(struct page *page, unsigned int count) {
+    if (!page) return;
+    atomic_sub((int)count, &page->_refcount);
+    if (atomic_read(&page->_refcount) <= 0) __free_pages(page, page->order);
+}
+static inline bool dev_page_is_reusable(const struct page *page) { (void)page; return true; }
 struct page *virt_to_head_page(const void *x);
 static inline void free_pages(unsigned long addr, unsigned int order) {
     struct page *p = virt_to_head_page((const void *)addr);
@@ -1173,57 +1321,8 @@ static inline phys_addr_t page_to_phys(const struct page *page) { return (phys_a
 static inline void *phys_to_virt(phys_addr_t addr) { return (void *)(uintptr_t)addr; }
 
 /* --------------------------------------------------------------------------
- * MMIO & Port I/O (UEFI x86_64 identity-mapped)
+ * MMIO & Port I/O (UEFI x86_64 identity-mapped + PIO-tagged ioport_map)
  * -------------------------------------------------------------------------- */
-static inline u8  readb(const volatile void __iomem *addr) { return *(const volatile u8 *)addr; }
-static inline u16 readw(const volatile void __iomem *addr) { return *(const volatile u16 *)addr; }
-static inline u32 readl(const volatile void __iomem *addr) { return *(const volatile u32 *)addr; }
-static inline u64 readq(const volatile void __iomem *addr) { return *(const volatile u64 *)addr; }
-static inline void writeb(u8  v, volatile void __iomem *addr) { *(volatile u8  *)addr = v; }
-static inline void writew(u16 v, volatile void __iomem *addr) { *(volatile u16 *)addr = v; }
-static inline void writel(u32 v, volatile void __iomem *addr) { *(volatile u32 *)addr = v; }
-static inline void writeq(u64 v, volatile void __iomem *addr) { *(volatile u64 *)addr = v; }
-
-static inline u8  ioread8(const volatile void __iomem *addr)  { return readb(addr); }
-static inline u16 ioread16(const volatile void __iomem *addr) { return readw(addr); }
-static inline u32 ioread32(const volatile void __iomem *addr) { return readl(addr); }
-static inline void iowrite8(u8 v, volatile void __iomem *addr)   { writeb(v, addr); }
-static inline void iowrite16(u16 v, volatile void __iomem *addr) { writew(v, addr); }
-static inline void iowrite32(u32 v, volatile void __iomem *addr) { writel(v, addr); }
-
-static inline void ioread16_rep(const volatile void __iomem *addr, void *buf, unsigned long count) {
-    u16 *b = (u16 *)buf;
-    while (count--) *b++ = readw(addr);
-}
-static inline void iowrite16_rep(volatile void __iomem *addr, const void *buf, unsigned long count) {
-    const u16 *b = (const u16 *)buf;
-    while (count--) writew(*b++, addr);
-}
-static inline void __iowrite32_copy(void __iomem *to, const void *from, size_t count) {
-    volatile u32 *dst = (volatile u32 *)to;
-    const u32 *src = (const u32 *)from;
-    while (count--) *dst++ = *src++;
-}
-static inline void __ioread32_copy(void *to, const void __iomem *from, size_t count) {
-    u32 *dst = (u32 *)to;
-    const volatile u32 *src = (const volatile u32 *)from;
-    while (count--) *dst++ = *src++;
-}
-static inline void memcpy_fromio(void *to, const volatile void __iomem *from, size_t count) {
-    u8 *dst = (u8 *)to;
-    const volatile u8 *src = (const volatile u8 *)from;
-    while (count--) *dst++ = *src++;
-}
-static inline void memcpy_toio(volatile void __iomem *to, const void *from, size_t count) {
-    volatile u8 *dst = (volatile u8 *)to;
-    const u8 *src = (const u8 *)from;
-    while (count--) *dst++ = *src++;
-}
-static inline void memset_io(volatile void __iomem *dst, int c, size_t count) {
-    volatile u8 *d = (volatile u8 *)dst;
-    while (count--) *d++ = (u8)c;
-}
-
 static inline u8 inb(unsigned long port) {
     u8 val;
     __asm__ __volatile__("inb %w1, %b0" : "=a"(val) : "Nd"(port));
@@ -1248,12 +1347,132 @@ static inline void outw(u16 val, unsigned long port) {
 static inline void outl(u32 val, unsigned long port) {
     __asm__ __volatile__("outl %0, %w1" :: "a"(val), "Nd"(port));
 }
+static inline u8  inb_p(unsigned long port) { return inb(port); }
+static inline u16 inw_p(unsigned long port) { return inw(port); }
+static inline u32 inl_p(unsigned long port) { return inl(port); }
+static inline void outb_p(u8 val, unsigned long port) { outb(val, port); }
+static inline void outw_p(u16 val, unsigned long port) { outw(val, port); }
+static inline void outl_p(u32 val, unsigned long port) { outl(val, port); }
+static inline void insb(unsigned long port, void *addr, unsigned long count) {
+    u8 *p = (u8 *)addr;
+    while (count--) *p++ = inb(port);
+}
+static inline void insw(unsigned long port, void *addr, unsigned long count) {
+    u16 *p = (u16 *)addr;
+    while (count--) *p++ = inw(port);
+}
+static inline void insl(unsigned long port, void *addr, unsigned long count) {
+    u32 *p = (u32 *)addr;
+    while (count--) *p++ = inl(port);
+}
+static inline void outsb(unsigned long port, const void *addr, unsigned long count) {
+    const u8 *p = (const u8 *)addr;
+    while (count--) outb(*p++, port);
+}
+static inline void outsw(unsigned long port, const void *addr, unsigned long count) {
+    const u16 *p = (const u16 *)addr;
+    while (count--) outw(*p++, port);
+}
+static inline void outsl(unsigned long port, const void *addr, unsigned long count) {
+    const u32 *p = (const u32 *)addr;
+    while (count--) outl(*p++, port);
+}
+
+#define DDE_PIO_TAG (1ULL << 62)
+static inline bool dde_is_pio_addr(const volatile void __iomem *addr) {
+    return ((uintptr_t)addr & DDE_PIO_TAG) != 0;
+}
+static inline unsigned long dde_pio_port(const volatile void __iomem *addr) {
+    return (unsigned long)((uintptr_t)addr & 0xffffUL);
+}
+static inline void __iomem *ioport_map(unsigned long port, unsigned int nr) {
+    (void)nr;
+    return (void __iomem *)(DDE_PIO_TAG | (uintptr_t)(port & 0xffffUL));
+}
+static inline void ioport_unmap(void __iomem *p) { (void)p; }
+
+static inline u8  readb(const volatile void __iomem *addr) { return *(const volatile u8 *)addr; }
+static inline u16 readw(const volatile void __iomem *addr) { return *(const volatile u16 *)addr; }
+static inline u32 readl(const volatile void __iomem *addr) { return *(const volatile u32 *)addr; }
+static inline u64 readq(const volatile void __iomem *addr) { return *(const volatile u64 *)addr; }
+static inline void writeb(u8  v, volatile void __iomem *addr) { *(volatile u8  *)addr = v; }
+static inline void writew(u16 v, volatile void __iomem *addr) { *(volatile u16 *)addr = v; }
+static inline void writel(u32 v, volatile void __iomem *addr) { *(volatile u32 *)addr = v; }
+static inline void writeq(u64 v, volatile void __iomem *addr) { *(volatile u64 *)addr = v; }
+
+static inline u8  ioread8(const volatile void __iomem *addr)  { return dde_is_pio_addr(addr) ? inb(dde_pio_port(addr)) : readb(addr); }
+static inline u16 ioread16(const volatile void __iomem *addr) { return dde_is_pio_addr(addr) ? inw(dde_pio_port(addr)) : readw(addr); }
+static inline u32 ioread32(const volatile void __iomem *addr) { return dde_is_pio_addr(addr) ? inl(dde_pio_port(addr)) : readl(addr); }
+static inline void iowrite8(u8 v, volatile void __iomem *addr)   { if (dde_is_pio_addr(addr)) outb(v, dde_pio_port(addr)); else writeb(v, addr); }
+static inline void iowrite16(u16 v, volatile void __iomem *addr) { if (dde_is_pio_addr(addr)) outw(v, dde_pio_port(addr)); else writew(v, addr); }
+static inline void iowrite32(u32 v, volatile void __iomem *addr) { if (dde_is_pio_addr(addr)) outl(v, dde_pio_port(addr)); else writel(v, addr); }
+
+static inline void ioread8_rep(const volatile void __iomem *addr, void *buf, unsigned long count) {
+    if (dde_is_pio_addr(addr)) { insb(dde_pio_port(addr), buf, count); return; }
+    u8 *b = (u8 *)buf; while (count--) *b++ = readb(addr);
+}
+static inline void iowrite8_rep(volatile void __iomem *addr, const void *buf, unsigned long count) {
+    if (dde_is_pio_addr(addr)) { outsb(dde_pio_port(addr), buf, count); return; }
+    const u8 *b = (const u8 *)buf; while (count--) writeb(*b++, addr);
+}
+static inline void ioread16_rep(const volatile void __iomem *addr, void *buf, unsigned long count) {
+    if (dde_is_pio_addr(addr)) { insw(dde_pio_port(addr), buf, count); return; }
+    u16 *b = (u16 *)buf; while (count--) *b++ = readw(addr);
+}
+static inline void iowrite16_rep(volatile void __iomem *addr, const void *buf, unsigned long count) {
+    if (dde_is_pio_addr(addr)) { outsw(dde_pio_port(addr), buf, count); return; }
+    const u16 *b = (const u16 *)buf; while (count--) writew(*b++, addr);
+}
+static inline void ioread32_rep(const volatile void __iomem *addr, void *buf, unsigned long count) {
+    if (dde_is_pio_addr(addr)) { insl(dde_pio_port(addr), buf, count); return; }
+    u32 *b = (u32 *)buf; while (count--) *b++ = readl(addr);
+}
+static inline void iowrite32_rep(volatile void __iomem *addr, const void *buf, unsigned long count) {
+    if (dde_is_pio_addr(addr)) { outsl(dde_pio_port(addr), buf, count); return; }
+    const u32 *b = (const u32 *)buf; while (count--) writel(*b++, addr);
+}
+static inline void __iowrite32_copy(void __iomem *to, const void *from, size_t count) {
+    volatile u32 *dst = (volatile u32 *)to;
+    const u32 *src = (const u32 *)from;
+    while (count--) *dst++ = *src++;
+}
+static inline void __ioread32_copy(void *to, const void __iomem *from, size_t count) {
+    u32 *dst = (u32 *)to;
+    const volatile u32 *src = (const volatile u32 *)from;
+    while (count--) *dst++ = *src++;
+}
+static inline u16 ioread16be(const volatile void __iomem *addr) { return swab16(ioread16(addr)); }
+static inline u32 ioread32be(const volatile void __iomem *addr) { return swab32(ioread32(addr)); }
+static inline void iowrite16be(u16 v, volatile void __iomem *addr) { iowrite16(swab16(v), addr); }
+static inline void iowrite32be(u32 v, volatile void __iomem *addr) { iowrite32(swab32(v), addr); }
 
 static inline void __iomem *ioremap(phys_addr_t phys_addr, size_t size) {
     (void)size;
     return (void __iomem *)(uintptr_t)phys_addr;
 }
 static inline void iounmap(volatile void __iomem *addr) { (void)addr; }
+static inline void memcpy_fromio(void *to, const volatile void __iomem *from, size_t count) {
+    u8 *dst = (u8 *)to;
+    const volatile u8 *src = (const volatile u8 *)from;
+    while (count--) *dst++ = *src++;
+}
+static inline void memcpy_toio(volatile void __iomem *to, const void *from, size_t count) {
+    volatile u8 *dst = (volatile u8 *)to;
+    const u8 *src = (const u8 *)from;
+    while (count--) *dst++ = *src++;
+}
+static inline void memset_io(volatile void __iomem *dst, int c, size_t count) {
+    volatile u8 *d = (volatile u8 *)dst;
+    while (count--) *d++ = (u8)c;
+}
+static inline void *request_region(unsigned long start, unsigned long n, const char *name) {
+    (void)n; (void)name; return (void *)(uintptr_t)(start ? start : 1);
+}
+static inline void release_region(unsigned long start, unsigned long n) { (void)start; (void)n; }
+static inline void *request_mem_region(unsigned long start, unsigned long n, const char *name) {
+    (void)n; (void)name; return (void *)(uintptr_t)(start ? start : 1);
+}
+static inline void release_mem_region(unsigned long start, unsigned long n) { (void)start; (void)n; }
 
 /* --------------------------------------------------------------------------
  * Time, jiffies, delays, timers, workqueues
@@ -1271,6 +1490,10 @@ static inline void iounmap(volatile void __iomem *addr) { (void)addr; }
 #define CLOCK_BOOTTIME 7
 #endif
 typedef s64 time64_t;
+#define NSEC_PER_MSEC 1000000L
+#define CLOCK_REALTIME  0
+#define CLOCK_MONOTONIC 1
+#define CLOCK_TAI       11
 
 extern volatile unsigned long jiffies;
 unsigned long dde_jiffies(void);
@@ -1282,8 +1505,6 @@ static inline ktime_t ktime_get_real(void) { return ktime_get_boottime(); }
 static inline ktime_t ktime_get_raw(void) { return ktime_get_boottime(); }
 static inline s64 ktime_to_ns(ktime_t kt) { return (s64)kt; }
 #define NR_CPUS 1
-static inline unsigned int num_possible_cpus(void) { return 1; }
-static inline unsigned int num_online_cpus(void) { return 1; }
 
 #define read_poll_timeout_atomic(op, val, cond, delay_us, timeout_us, delay_before_read, args...) ({ \
     unsigned long __timeout_us = (timeout_us); \
@@ -1309,48 +1530,144 @@ static inline unsigned int num_online_cpus(void) { return 1; }
     readx_poll_timeout(readl, addr, val, cond, sleep_us, timeout_us)
 #define readl_poll_timeout_atomic(addr, val, cond, delay_us, timeout_us) \
     readx_poll_timeout_atomic(readl, addr, val, cond, delay_us, timeout_us)
+static inline ktime_t ktime_get_clocktai(void) { return ktime_get_boottime(); }
+static inline ktime_t ns_to_ktime(u64 ns) { return (ktime_t)ns; }
+static inline ktime_t ktime_set(const s64 secs, const unsigned long nsecs) { return (ktime_t)(secs * NSEC_PER_SEC + (s64)nsecs); }
+static inline ktime_t ktime_add_ns(const ktime_t kt, u64 nsec) { return kt + nsec; }
+static inline ktime_t ktime_sub_ns(const ktime_t kt, u64 nsec) { return kt - nsec; }
+static inline int ktime_compare(const ktime_t cmp1, const ktime_t cmp2) {
+    if (cmp1 < cmp2) return -1;
+    if (cmp1 > cmp2) return 1;
+    return 0;
+}
+struct system_time_snapshot {
+    u64 cycles;
+    ktime_t real;
+    ktime_t raw;
+    ktime_t mono;
+    u8 cs_id;
+    u8 clock_was_set_seq;
+    bool cs_was_changed_seq;
+};
+enum hrtimer_restart { HRTIMER_NORESTART = 0, HRTIMER_RESTART = 1 };
+enum hrtimer_mode { HRTIMER_MODE_ABS = 0, HRTIMER_MODE_REL = 1 };
+struct hrtimer {
+    enum hrtimer_restart (*function)(struct hrtimer *);
+    ktime_t expires;
+};
+static inline void hrtimer_setup(struct hrtimer *timer, enum hrtimer_restart (*fn)(struct hrtimer *), int clock_id, enum hrtimer_mode mode) {
+    (void)clock_id; (void)mode;
+    if (timer) { timer->function = fn; timer->expires = 0; }
+}
+static inline void hrtimer_start(struct hrtimer *timer, ktime_t tim, const enum hrtimer_mode mode) {
+    (void)mode; if (timer) timer->expires = tim;
+}
+static inline int hrtimer_cancel(struct hrtimer *timer) { (void)timer; return 0; }
+struct static_key_false { int enabled; };
+#define DECLARE_STATIC_KEY_FALSE(name) extern struct static_key_false name
+#define DEFINE_STATIC_KEY_FALSE(name)  struct static_key_false name = { 0 }
+#define static_branch_unlikely(x)      ((void)(x), false)
+#define static_branch_likely(x)        ((void)(x), true)
 static inline ktime_t ktime_sub(ktime_t lhs, ktime_t rhs) { return lhs - rhs; }
 static inline s64 ktime_to_us(ktime_t kt) { return (s64)(kt / 1000ULL); }
 static inline s64 ktime_to_ms(ktime_t kt) { return (s64)(kt / 1000000ULL); }
 static inline s64 ktime_us_delta(ktime_t later, ktime_t earlier) { return ktime_to_us(ktime_sub(later, earlier)); }
 static inline s64 ktime_ms_delta(ktime_t later, ktime_t earlier) { return ktime_to_ms(ktime_sub(later, earlier)); }
 struct device;
+#define SG_CHAIN  0x01UL
+#define SG_END    0x02UL
+#define SG_PAGE_LINK_MASK (SG_CHAIN | SG_END)
+
 struct scatterlist {
-    struct page *page;
-    unsigned int offset;
-    unsigned int length;
-    dma_addr_t dma_address;
-    unsigned int dma_length;
-    struct scatterlist *chain_next;
+    unsigned long page_link;
+    unsigned int  offset;
+    unsigned int  length;
+    dma_addr_t    dma_address;
+    unsigned int  dma_length;
 };
 struct sg_table {
     struct scatterlist *sgl;
     unsigned int nents;
     unsigned int orig_nents;
 };
-static inline dma_addr_t sg_dma_address(const struct scatterlist *sg) { return sg->dma_address; }
-static inline unsigned int sg_dma_len(const struct scatterlist *sg) { return sg->dma_length ? sg->dma_length : sg->length; }
-#define for_each_sgtable_dma_sg(sgt, sg, i) \
-    for ((i) = 0, (sg) = (sgt)->sgl; (i) < (sgt)->nents; (i)++, (sg) = sg_next(sg))
-#define DMA_ATTR_SKIP_CPU_SYNC (1UL << 5)
-static inline void sg_init_table(struct scatterlist *sgl, unsigned int nents) {
-    memset(sgl, 0, sizeof(*sgl) * nents);
+static inline bool sg_is_chain(const struct scatterlist *sg) { return (sg->page_link & SG_CHAIN) != 0; }
+static inline bool sg_is_last(const struct scatterlist *sg)  { return (sg->page_link & SG_END) != 0; }
+static inline struct scatterlist *sg_chain_ptr(const struct scatterlist *sg) {
+    return (struct scatterlist *)(sg->page_link & ~SG_PAGE_LINK_MASK);
+}
+static inline struct page *sg_page(const struct scatterlist *sg) {
+    return (struct page *)(sg->page_link & ~SG_PAGE_LINK_MASK);
+}
+static inline void sg_assign_page(struct scatterlist *sg, struct page *page) {
+    unsigned long page_link = sg->page_link & SG_PAGE_LINK_MASK;
+    sg->page_link = page_link | (unsigned long)page;
 }
 static inline void sg_set_page(struct scatterlist *sg, struct page *page, unsigned int len, unsigned int offset) {
-    sg->page = page; sg->length = len; sg->offset = offset;
+    sg_assign_page(sg, page);
+    sg->offset = offset;
+    sg->length = len;
+    sg->dma_address = (dma_addr_t)((uintptr_t)page_address(page) + offset);
+    sg->dma_length = len;
 }
 static inline void sg_set_buf(struct scatterlist *sg, const void *buf, unsigned int buflen) {
-    sg->page = (struct page *)(uintptr_t)buf; sg->length = buflen; sg->offset = 0;
+    struct page *pg = virt_to_page(buf);
+    if (pg) {
+        unsigned int off = (unsigned int)((uintptr_t)buf - (uintptr_t)page_address(pg));
+        sg_set_page(sg, pg, buflen, off);
+    } else {
+        /* Fallback for kmalloc/stack buffers not in tracked pages: store raw pointer in dma_address */
+        sg->page_link = sg->page_link & SG_PAGE_LINK_MASK;
+        sg->offset = (unsigned int)((uintptr_t)buf & (PAGE_SIZE - 1));
+        sg->length = buflen;
+        sg->dma_address = (dma_addr_t)(uintptr_t)buf;
+        sg->dma_length = buflen;
+    }
+}
+static inline phys_addr_t sg_phys(const struct scatterlist *sg) {
+    if (sg->dma_address) return (phys_addr_t)sg->dma_address;
+    struct page *pg = sg_page(sg);
+    return pg ? (phys_addr_t)((uintptr_t)page_address(pg) + sg->offset) : 0;
+}
+static inline void *sg_virt(const struct scatterlist *sg) {
+    return (void *)(uintptr_t)sg_phys(sg);
+}
+#define sg_dma_address(sg) ((sg)->dma_address)
+#define sg_dma_len(sg)     ((sg)->dma_length)
+static inline void sg_mark_end(struct scatterlist *sg) {
+    sg->page_link |= SG_END;
+    sg->page_link &= ~SG_CHAIN;
+}
+static inline void sg_unmark_end(struct scatterlist *sg) { sg->page_link &= ~SG_END; }
+static inline void sg_init_table(struct scatterlist *sgl, unsigned int nents) {
+    memset(sgl, 0, sizeof(*sgl) * nents);
+    if (nents > 0) sg_mark_end(&sgl[nents - 1]);
+}
+static inline void sg_init_one(struct scatterlist *sg, const void *buf, unsigned int buflen) {
+    sg_init_table(sg, 1);
+    sg_set_buf(sg, buf, buflen);
 }
 static inline void sg_chain(struct scatterlist *prv, unsigned int prv_nents, struct scatterlist *sgl) {
-    if (prv && prv_nents > 0) prv[prv_nents - 1].chain_next = sgl;
+    if (prv && prv_nents > 0) {
+        prv[prv_nents - 1].offset = 0;
+        prv[prv_nents - 1].length = 0;
+        prv[prv_nents - 1].page_link = ((unsigned long)sgl | SG_CHAIN) & ~SG_END;
+    }
 }
 static inline struct scatterlist *sg_next(struct scatterlist *sg) {
-    return sg ? (sg->chain_next ? sg->chain_next : sg + 1) : NULL;
+    if (!sg || sg_is_last(sg)) return NULL;
+    sg++;
+    if (sg_is_chain(sg)) sg = sg_chain_ptr(sg);
+    return sg;
 }
-static inline int sg_nents(struct scatterlist *sg) { return sg ? 1 : 0; }
+static inline int sg_nents(struct scatterlist *sg) {
+    int n = 0;
+    for (; sg; sg = sg_next(sg)) n++;
+    return n;
+}
 #define for_each_sg(sglist, sg, nr, __i) \
-    for (__i = 0, (sg) = (sglist); __i < (nr); __i++, (sg) = sg_next(sg))
+    for (__i = 0, (sg) = (sglist); __i < (nr) && (sg); __i++, (sg) = sg_next(sg))
+#define for_each_sgtable_dma_sg(sgt, sg, i) \
+    for ((i) = 0, (sg) = (sgt)->sgl; (i) < (sgt)->nents && (sg); (i)++, (sg) = sg_next(sg))
 static inline size_t sg_pcopy_from_buffer(struct scatterlist *sgl, unsigned int nents,
                                           const void *buf, size_t buflen, off_t skip) {
     (void)sgl; (void)nents; (void)buf; (void)skip; return buflen;
@@ -1366,6 +1683,7 @@ static inline void dev_coredumpsg(struct device *dev, struct scatterlist *table,
 static inline unsigned long msecs_to_jiffies(const unsigned int m) { return (unsigned long)m; }
 static inline unsigned long usecs_to_jiffies(const unsigned int u) { return (unsigned long)DIV_ROUND_UP(u, 1000u); }
 static inline unsigned int jiffies_to_msecs(const unsigned long j) { return (unsigned int)j; }
+static inline unsigned int jiffies_to_usecs(const unsigned long j) { return (unsigned int)(j * 1000u); }
 #define time_after(a, b)      (dde_jiffies(), (long)((b) - (a)) < 0)
 #define time_before(a, b)     time_after(b, a)
 #define time_after_eq(a, b)   (dde_jiffies(), (long)((a) - (b)) >= 0)
@@ -1440,41 +1758,11 @@ static inline void ktime_get_real_ts64(struct timespec64 *ts) {
     ts->tv_nsec = (long)(ns % NSEC_PER_SEC);
 }
 
-/* hrtimer stubs */
-enum hrtimer_restart { HRTIMER_NORESTART = 0, HRTIMER_RESTART = 1 };
-enum hrtimer_mode { HRTIMER_MODE_ABS = 0, HRTIMER_MODE_REL = 1, HRTIMER_MODE_REL_PINNED = 5 };
-#ifndef CLOCK_MONOTONIC
-#define CLOCK_MONOTONIC 1
-#endif
-struct hrtimer {
-    enum hrtimer_restart (*function)(struct hrtimer *);
-    ktime_t expires;
-    bool active;
-};
 static inline void hrtimer_init(struct hrtimer *timer, int clock_id, enum hrtimer_mode mode) {
     (void)clock_id; (void)mode;
     memset(timer, 0, sizeof(*timer));
 }
-static inline void hrtimer_setup(struct hrtimer *timer, enum hrtimer_restart (*fn)(struct hrtimer *),
-                                 int clock_id, enum hrtimer_mode mode) {
-    hrtimer_init(timer, clock_id, mode);
-    timer->function = fn;
-}
-static inline void hrtimer_start(struct hrtimer *timer, ktime_t tim, enum hrtimer_mode mode) {
-    (void)mode;
-    timer->expires = tim;
-    timer->active = true;
-}
-static inline int hrtimer_cancel(struct hrtimer *timer) {
-    int was = timer->active ? 1 : 0;
-    timer->active = false;
-    return was;
-}
-static inline ktime_t ns_to_ktime(u64 ns) { return (ktime_t)ns; }
 static inline ktime_t ms_to_ktime(u64 ms) { return (ktime_t)(ms * 1000000ULL); }
-static inline ktime_t ktime_set(const s64 secs, const unsigned long nsecs) {
-    return (ktime_t)secs * NSEC_PER_SEC + nsecs;
-}
 
 void udelay(unsigned long usecs);
 void mdelay(unsigned long msecs);
@@ -1500,6 +1788,7 @@ struct timer_list {
 #define from_timer(var, callback_timer, timer_fieldname) \
     timer_container_of(var, callback_timer, timer_fieldname)
 
+#define TIMER_DEFERRABLE 0x00080000U
 void timer_setup(struct timer_list *timer, void (*callback)(struct timer_list *), unsigned int flags);
 int  mod_timer(struct timer_list *timer, unsigned long expires);
 static inline void add_timer(struct timer_list *timer) { mod_timer(timer, timer->expires); }
@@ -1544,12 +1833,17 @@ bool schedule_work(struct work_struct *work);
 bool schedule_delayed_work(struct delayed_work *dwork, unsigned long delay);
 bool cancel_work_sync(struct work_struct *work);
 static inline bool cancel_work(struct work_struct *work) { return cancel_work_sync(work); }
+static inline bool disable_work(struct work_struct *work) { return cancel_work_sync(work); }
+static inline bool disable_work_sync(struct work_struct *work) { return cancel_work_sync(work); }
+static inline bool enable_work(struct work_struct *work) { (void)work; return true; }
 bool cancel_delayed_work(struct delayed_work *dwork);
 bool cancel_delayed_work_sync(struct delayed_work *dwork);
 static inline bool work_pending(const struct work_struct *work) { return work && work->pending; }
 static inline bool delayed_work_pending(const struct delayed_work *dwork) {
     return dwork && (dwork->delayed_pending || dwork->work.pending);
 }
+static inline bool disable_delayed_work_sync(struct delayed_work *dwork) { return cancel_delayed_work_sync(dwork); }
+static inline bool enable_delayed_work(struct delayed_work *dwork) { (void)dwork; return true; }
 void flush_scheduled_work(void);
 struct workqueue_struct { int dummy; };
 #define system_wq ((struct workqueue_struct *)0)
@@ -1599,6 +1893,7 @@ struct kobject { int dummy; };
 static inline int kobject_uevent_env(struct kobject *kobj, int action, char *envp[]) {
     (void)kobj; (void)action; (void)envp; return 0;
 }
+struct device_driver;
 struct device {
     const char *name;
     void       *driver_data;
@@ -1609,6 +1904,8 @@ struct device {
     struct device *parent;
     struct bus_type *bus;
     struct kobject kobj;
+    struct device_driver *driver;
+    void (*release)(struct device *dev);
 };
 static inline void device_release_driver(struct device *dev) { (void)dev; }
 static inline int device_reprobe(struct device *dev) { (void)dev; return 0; }
@@ -1637,6 +1934,42 @@ struct platform_driver {
 };
 static inline int platform_driver_register(struct platform_driver *drv) { (void)drv; return 0; }
 static inline void platform_driver_unregister(struct platform_driver *drv) { (void)drv; }
+static inline int dev_set_name(struct device *dev, const char *fmt, ...) { (void)dev; (void)fmt; return 0; }
+struct ida { int next; };
+#define DEFINE_IDA(name) struct ida name = { 0 }
+static inline void ida_init(struct ida *ida) { if (ida) ida->next = 0; }
+static inline void ida_destroy(struct ida *ida) { (void)ida; }
+static inline int  ida_alloc(struct ida *ida, gfp_t gfp) { (void)gfp; return ida ? ida->next++ : 0; }
+static inline int  ida_alloc_range(struct ida *ida, unsigned int min, unsigned int max, gfp_t gfp) {
+    (void)max; (void)gfp; if (!ida) return (int)min;
+    int id = ida->next < (int)min ? (int)min : ida->next;
+    ida->next = id + 1;
+    return id;
+}
+static inline void ida_free(struct ida *ida, unsigned int id) { (void)ida; (void)id; }
+
+static inline bool zalloc_cpumask_var(cpumask_var_t *mask, gfp_t flags) { (void)flags; if (mask) (*mask)[0].bits[0] = 0; return true; }
+static inline bool alloc_cpumask_var(cpumask_var_t *mask, gfp_t flags) { return zalloc_cpumask_var(mask, flags); }
+static inline void free_cpumask_var(cpumask_var_t mask) { (void)mask; }
+static inline void cpumask_copy(struct cpumask *dstp, const struct cpumask *srcp) { if (dstp && srcp) *dstp = *srcp; }
+static inline unsigned long *cpumask_bits(struct cpumask *maskp) { return maskp ? maskp->bits : NULL; }
+static inline int  irq_set_affinity_and_hint(unsigned int irq, const struct cpumask *m) { (void)irq; (void)m; return 0; }
+static inline int  irq_update_affinity_hint(unsigned int irq, const struct cpumask *m) { (void)irq; (void)m; return 0; }
+static inline void cpumask_set_cpu(unsigned int cpu, struct cpumask *dstp) { if (dstp && cpu < 64) dstp->bits[0] |= (1UL << cpu); }
+static inline void cpumask_clear(struct cpumask *dstp) { if (dstp) dstp->bits[0] = 0; }
+static inline bool cpumask_test_cpu(int cpu, const struct cpumask *cpumask) { return cpumask && cpu >= 0 && cpu < 64 && ((cpumask->bits[0] >> cpu) & 1UL); }
+static inline unsigned int cpumask_first(const struct cpumask *srcp) { return srcp && srcp->bits[0] ? (unsigned int)__ffs(srcp->bits[0]) : 1; }
+static inline unsigned int cpumask_weight(const struct cpumask *srcp) { return srcp ? (unsigned int)hweight_long(srcp->bits[0]) : 0; }
+static inline const struct cpumask *cpumask_of(int cpu) { static const struct cpumask m = { { 1UL } }; (void)cpu; return &m; }
+struct irq_affinity {
+    unsigned int pre_vectors;
+    unsigned int post_vectors;
+    unsigned int nr_sets;
+    unsigned int set_size[4];
+    void (*calc_sets)(struct irq_affinity *affd, unsigned int nvecs);
+    void *priv;
+};
+#define dev_WARN_ONCE(dev, cond, fmt, ...) WARN_ONCE(cond, fmt, ##__VA_ARGS__)
 
 static inline struct device_node *of_get_child_by_name(const struct device_node *node, const char *name) {
     (void)node; (void)name; return NULL;
@@ -1668,6 +2001,10 @@ static inline int of_get_mac_address(struct device_node *np, u8 *addr) {
 }
 static inline int device_get_mac_address(struct device *dev, char *addr) {
     (void)dev; (void)addr; return -ENOENT;
+}
+struct net_device;
+static inline int of_get_ethdev_address(struct device_node *np, struct net_device *dev) {
+    (void)np; (void)dev; return -ENOENT;
 }
 struct property { const char *name; int length; void *value; };
 static inline struct property *of_find_property(const struct device_node *np, const char *name, int *lenp) {
@@ -1767,6 +2104,15 @@ static inline void  dev_set_drvdata(struct device *dev, void *data) { dev->drive
 #define dev_crit(dev, fmt, ...)      printk("CRT %s: " fmt, dev_name(dev), ##__VA_ARGS__)
 #define dev_notice(dev, fmt, ...) printk("NTC %s: " fmt, dev_name(dev), ##__VA_ARGS__)
 #define dev_dbg(dev, fmt, ...)    do { if (0) printk(fmt, ##__VA_ARGS__); } while (0)
+static inline int dev_err_probe(const struct device *dev, int err, const char *fmt, ...) {
+    (void)dev; (void)fmt; return err;
+}
+struct clk { int dummy; };
+static inline struct clk *devm_clk_get_optional_enabled(struct device *dev, const char *id) {
+    (void)dev; (void)id; return NULL;
+}
+static inline int clk_prepare_enable(struct clk *clk) { (void)clk; return 0; }
+static inline void clk_disable_unprepare(struct clk *clk) { (void)clk; }
 
 /* DMA */
 enum dma_data_direction {
@@ -1778,6 +2124,8 @@ enum dma_data_direction {
 
 #define DMA_BIT_MASK(n) (((n) == 64) ? ~0ULL : ((1ULL << ((n) & 63)) - 1))
 #define DMA_MAPPING_ERROR (~(dma_addr_t)0)
+static inline size_t dma_max_mapping_size(struct device *dev) { (void)dev; return (size_t)1UL << 30; }
+static inline bool dma_need_sync(struct device *dev, dma_addr_t dma_addr) { (void)dev; (void)dma_addr; return false; }
 
 void *dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle, gfp_t gfp);
 void  dma_free_coherent(struct device *dev, size_t size, void *cpu_addr, dma_addr_t dma_handle);
@@ -1822,7 +2170,7 @@ static inline int dma_map_sgtable(struct device *dev, struct sg_table *sgt, enum
     (void)dev; (void)dir; (void)attrs;
     for (unsigned int i = 0; i < sgt->orig_nents; i++) {
         struct scatterlist *sg = &sgt->sgl[i];
-        sg->dma_address = (dma_addr_t)((uintptr_t)page_address(sg->page) + sg->offset);
+        sg->dma_address = (dma_addr_t)sg_phys(sg);
         sg->dma_length = sg->length;
     }
     sgt->nents = sgt->orig_nents;
@@ -1831,12 +2179,23 @@ static inline int dma_map_sgtable(struct device *dev, struct sg_table *sgt, enum
 static inline void dma_unmap_sgtable(struct device *dev, struct sg_table *sgt, enum dma_data_direction dir, unsigned long attrs) {
     (void)dev; (void)sgt; (void)dir; (void)attrs;
 }
+#define DMA_ATTR_WEAK_ORDERING  (1UL << 1)
+#define DMA_ATTR_SKIP_CPU_SYNC  (1UL << 5)
+static inline void dma_unmap_page_attrs(struct device *dev, dma_addr_t addr, size_t size, enum dma_data_direction dir, unsigned long attrs) {
+    (void)attrs; dma_unmap_page(dev, addr, size, dir);
+}
 static inline int dma_mapping_error(struct device *dev, dma_addr_t addr) { (void)dev; return addr == 0; }
 static inline void dma_sync_single_for_cpu(struct device *dev, dma_addr_t addr, size_t size, enum dma_data_direction dir) {
     (void)dev; (void)addr; (void)size; (void)dir; rmb();
 }
 static inline void dma_sync_single_for_device(struct device *dev, dma_addr_t addr, size_t size, enum dma_data_direction dir) {
     (void)dev; (void)addr; (void)size; (void)dir; wmb();
+}
+static inline void dma_sync_single_range_for_cpu(struct device *dev, dma_addr_t addr, unsigned long offset, size_t size, enum dma_data_direction dir) {
+    dma_sync_single_for_cpu(dev, addr + offset, size, dir);
+}
+static inline void dma_sync_single_range_for_device(struct device *dev, dma_addr_t addr, unsigned long offset, size_t size, enum dma_data_direction dir) {
+    dma_sync_single_for_device(dev, addr + offset, size, dir);
 }
 static inline int dma_set_mask_and_coherent(struct device *dev, u64 mask) {
     if (dev) {
@@ -1849,8 +2208,460 @@ static inline int dma_set_mask_and_coherent(struct device *dev, u64 mask) {
 static inline int dma_set_mask(struct device *dev, u64 mask) { return dma_set_mask_and_coherent(dev, mask); }
 static inline int dma_set_coherent_mask(struct device *dev, u64 mask) { return dma_set_mask_and_coherent(dev, mask); }
 
+#define DEFINE_DMA_UNMAP_ADDR(ADDR_NAME) dma_addr_t ADDR_NAME
+#define DEFINE_DMA_UNMAP_LEN(LEN_NAME)   __u32 LEN_NAME
+#define dma_unmap_addr(PTR, ADDR_NAME)   ((PTR)->ADDR_NAME)
+#define dma_unmap_addr_set(PTR, ADDR_NAME, VAL) (((PTR)->ADDR_NAME) = (VAL))
+#define dma_unmap_len(PTR, LEN_NAME)     ((PTR)->LEN_NAME)
+#define dma_unmap_len_set(PTR, LEN_NAME, VAL) (((PTR)->LEN_NAME) = (VAL))
+
+/* u64_stats_sync (single-core cooperative) */
+struct u64_stats_sync { unsigned int seq; };
+typedef struct { u64 v; } u64_stats_t;
+static inline void u64_stats_init(struct u64_stats_sync *syncp) { if (syncp) syncp->seq = 0; }
+static inline void u64_stats_update_begin(struct u64_stats_sync *syncp) { (void)syncp; }
+static inline void u64_stats_update_end(struct u64_stats_sync *syncp) { (void)syncp; }
+static inline unsigned long u64_stats_update_begin_irqsave(struct u64_stats_sync *syncp) { (void)syncp; return 0; }
+static inline void u64_stats_update_end_irqrestore(struct u64_stats_sync *syncp, unsigned long flags) { (void)syncp; (void)flags; }
+static inline unsigned int u64_stats_fetch_begin(const struct u64_stats_sync *syncp) { (void)syncp; return 0; }
+static inline bool u64_stats_fetch_retry(const struct u64_stats_sync *syncp, unsigned int start) { (void)syncp; (void)start; return false; }
+static inline u64 u64_stats_read(const u64_stats_t *p) { return p->v; }
+static inline void u64_stats_set(u64_stats_t *p, u64 val) { p->v = val; }
+static inline void u64_stats_add(u64_stats_t *p, unsigned long val) { p->v += val; }
+static inline void u64_stats_inc(u64_stats_t *p) { p->v++; }
+
+/* PTP / timecounter / I2C minimal structs */
+static inline struct timespec64 ns_to_timespec64(s64 nsec) {
+    struct timespec64 ts;
+    ts.tv_sec = nsec / NSEC_PER_SEC;
+    ts.tv_nsec = (long)(nsec % NSEC_PER_SEC);
+    return ts;
+}
+static inline struct timespec64 ktime_to_timespec64(ktime_t kt) { return ns_to_timespec64((s64)kt); }
+static inline s64 timespec64_to_ns(const struct timespec64 *ts) { return ts->tv_sec * NSEC_PER_SEC + ts->tv_nsec; }
+static inline struct timespec64 timespec64_add(struct timespec64 lhs, struct timespec64 rhs) {
+    return ns_to_timespec64(timespec64_to_ns(&lhs) + timespec64_to_ns(&rhs));
+}
+static inline int timespec64_compare(const struct timespec64 *lhs, const struct timespec64 *rhs) {
+    if (lhs->tv_sec < rhs->tv_sec) return -1;
+    if (lhs->tv_sec > rhs->tv_sec) return 1;
+    return (lhs->tv_nsec < rhs->tv_nsec) ? -1 : (lhs->tv_nsec > rhs->tv_nsec ? 1 : 0);
+}
+enum ptp_pin_function { PTP_PF_NONE = 0, PTP_PF_EXTTS = 1, PTP_PF_PEROUT = 2, PTP_PF_PHYSYNC = 3 };
+enum ptp_clock_events { PTP_CLOCK_ALARM = 0, PTP_CLOCK_EXTTS = 1, PTP_CLOCK_PPS = 2, PTP_CLOCK_PPSUSR = 3 };
+struct ptp_clock_event { int type; int index; u64 timestamp; };
+struct ptp_clock;
+static inline void ptp_clock_event(struct ptp_clock *ptp, struct ptp_clock_event *event) { (void)ptp; (void)event; }
+static inline int  ptp_find_pin(struct ptp_clock *ptp, enum ptp_pin_function func, unsigned int chan) {
+    (void)ptp; (void)func; (void)chan; return -1;
+}
+struct cyclecounter {
+    u64 (*read)(struct cyclecounter *cc);
+    u64 mask;
+    u32 mult;
+    u32 shift;
+};
+#define CYCLECOUNTER_MASK(bits) ((bits) < 64 ? ((1ULL << (bits)) - 1) : ~0ULL)
+struct timecounter {
+    const struct cyclecounter *cc;
+    u64 cycle_last;
+    u64 nsec;
+    u64 mask;
+    u64 frac;
+};
+static inline void timecounter_init(struct timecounter *tc, const struct cyclecounter *cc, u64 start_tstamp) {
+    tc->cc = cc; tc->cycle_last = 0; tc->nsec = start_tstamp; tc->mask = cc ? cc->mask : ~0ULL; tc->frac = 0;
+}
+static inline u64 timecounter_read(struct timecounter *tc) { return tc ? tc->nsec : 0; }
+static inline u64 timecounter_cyc2time(const struct timecounter *tc, u64 cycle_tstamp) {
+    (void)tc; return cycle_tstamp;
+}
+struct ptp_system_timestamp { struct timespec64 pre_ts; struct timespec64 post_ts; };
+static inline void ptp_read_system_prets(struct ptp_system_timestamp *sts) { (void)sts; }
+static inline void ptp_read_system_postts(struct ptp_system_timestamp *sts) { (void)sts; }
+struct ptp_clock { int dummy; };
+struct ptp_pin_desc {
+    char name[64];
+    unsigned int index;
+    unsigned int func;
+    unsigned int chan;
+    unsigned int rsv[5];
+};
+struct ptp_clock_info {
+    void *owner;
+    char name[32];
+    s32 max_adj;
+    int n_alarm;
+    int n_ext_ts;
+    int n_per_out;
+    int n_pins;
+    int pps;
+    struct ptp_pin_desc *pin_config;
+    int (*adjfine)(struct ptp_clock_info *ptp, long scaled_ppm);
+    int (*adjtime)(struct ptp_clock_info *ptp, s64 delta);
+    int (*getcrosststamp)(struct ptp_clock_info *ptp, void *cts);
+    int (*gettime64)(struct ptp_clock_info *ptp, struct timespec64 *ts);
+    int (*settime64)(struct ptp_clock_info *ptp, const struct timespec64 *ts);
+};
+enum hwtstamp_tx_types {
+    HWTSTAMP_TX_OFF = 0,
+    HWTSTAMP_TX_ON = 1,
+    HWTSTAMP_TX_ONESTEP_SYNC = 2,
+    HWTSTAMP_TX_ONESTEP_P2P = 3,
+};
+enum hwtstamp_rx_filters {
+    HWTSTAMP_FILTER_NONE = 0,
+    HWTSTAMP_FILTER_ALL,
+    HWTSTAMP_FILTER_SOME,
+    HWTSTAMP_FILTER_PTP_V1_L4_EVENT,
+    HWTSTAMP_FILTER_PTP_V1_L4_SYNC,
+    HWTSTAMP_FILTER_PTP_V1_L4_DELAY_REQ,
+    HWTSTAMP_FILTER_PTP_V2_L4_EVENT,
+    HWTSTAMP_FILTER_PTP_V2_L4_SYNC,
+    HWTSTAMP_FILTER_PTP_V2_L4_DELAY_REQ,
+    HWTSTAMP_FILTER_PTP_V2_L2_EVENT,
+    HWTSTAMP_FILTER_PTP_V2_L2_SYNC,
+    HWTSTAMP_FILTER_PTP_V2_L2_DELAY_REQ,
+    HWTSTAMP_FILTER_PTP_V2_EVENT,
+    HWTSTAMP_FILTER_PTP_V2_SYNC,
+    HWTSTAMP_FILTER_PTP_V2_DELAY_REQ,
+    HWTSTAMP_FILTER_NTP_ALL,
+};
+#define PTP_EV_PORT 319
+#define ETH_P_1588  0x88F7
+struct skb_shared_hwtstamps {
+    ktime_t hwtstamp;
+    void *netdev_data;
+};
+#define SKBTX_HW_TSTAMP        (1 << 0)
+#define SKBTX_IN_PROGRESS      (1 << 2)
+#define SKBTX_HW_TSTAMP_NETDEV (1 << 7)
+#define SOF_TIMESTAMPING_BIND_PHC (1 << 15)
+#define NL_SET_ERR_MSG(extack, msg) do { (void)(extack); (void)(msg); } while (0)
+#define NL_SET_ERR_MSG_MOD(extack, msg) do { (void)(extack); (void)(msg); } while (0)
+#define NL_SET_ERR_MSG_FMT_MOD(extack, fmt, ...) do { (void)(extack); (void)(fmt); } while (0)
+struct kernel_hwtstamp_config {
+    int flags;
+    int tx_type;
+    int rx_filter;
+};
+struct hwtstamp_config {
+    int flags;
+    int tx_type;
+    int rx_filter;
+};
+struct msix_entry {
+    u32 vector;
+    u16 entry;
+};
+struct i2c_algo_bit_data {
+    void *data;
+    void (*setsda)(void *data, int state);
+    void (*setscl)(void *data, int state);
+    int  (*getsda)(void *data);
+    int  (*getscl)(void *data);
+    int  udelay;
+    int  timeout;
+};
+struct i2c_adapter {
+    void *owner;
+    unsigned int class;
+    const void *algo;
+    void *algo_data;
+    struct device dev;
+    char name[48];
+};
+struct i2c_client { struct device dev; };
+static inline int i2c_bit_add_bus(struct i2c_adapter *adap) { (void)adap; return 0; }
+static inline void i2c_del_adapter(struct i2c_adapter *adap) { (void)adap; }
+static inline s32 i2c_smbus_read_byte_data(const struct i2c_client *client, u8 command) { (void)client; (void)command; return -EOPNOTSUPP; }
+static inline s32 i2c_smbus_write_byte_data(const struct i2c_client *client, u8 command, u8 value) { (void)client; (void)command; (void)value; return -EOPNOTSUPP; }
+
+/* XDP / BPF / XSK / TC / Flow Dissector minimal stubs */
+struct bpf_prog_aux { bool xdp_has_frags; };
+struct bpf_prog { struct bpf_prog_aux *aux; int dummy; };
+struct xsk_buff_pool { struct xdp_desc *tx_descs; int dummy; };
+static inline struct bpf_prog *bpf_prog_add(struct bpf_prog *prog, int i) { (void)i; return prog; }
+static inline void bpf_prog_sub(struct bpf_prog *prog, int i) { (void)prog; (void)i; }
+struct xdp_rxq_info {
+    struct net_device *dev;
+    u32 queue_index;
+    u32 reg_state;
+    u32 frag_size;
+};
+struct xdp_buff {
+    void *data;
+    void *data_end;
+    void *data_meta;
+    void *data_hard_start;
+    struct xdp_rxq_info *rxq;
+    u32 frame_sz;
+    u32 flags;
+};
+struct xdp_frame {
+    void *data;
+    u16 len;
+    u16 headroom;
+    u32 metasize:8;
+    u32 frame_sz:24;
+    u32 flags;
+};
+struct xdp_frame_bulk {
+    int count;
+    void *xa;
+    struct xdp_frame *q[16];
+};
+struct netlink_ext_ack;
+struct netdev_bpf {
+    int command;
+    struct bpf_prog *prog;
+    u32 queue_id;
+    struct netlink_ext_ack *extack;
+    struct {
+        struct xsk_buff_pool *pool;
+        u16 queue_id;
+    } xsk;
+};
+#define XDP_XMIT_FLAGS_MASK 0x01
+static inline void xdp_init_buff(struct xdp_buff *xdp, u32 frame_sz, struct xdp_rxq_info *rxq) {
+    memset(xdp, 0, sizeof(*xdp)); xdp->frame_sz = frame_sz; xdp->rxq = rxq;
+}
+static inline void xdp_prepare_buff(struct xdp_buff *xdp, unsigned char *hard_start, int headroom, int data_len, const bool meta_valid) {
+    (void)meta_valid;
+    xdp->data_hard_start = hard_start;
+    xdp->data = hard_start + headroom;
+    xdp->data_end = xdp->data + data_len;
+    xdp->data_meta = xdp->data;
+}
+static inline void xdp_buff_clear_frags_flag(struct xdp_buff *xdp) { (void)xdp; }
+static inline void xdp_buff_set_frags_flag(struct xdp_buff *xdp) { (void)xdp; }
+static inline bool xdp_buff_has_frags(const struct xdp_buff *xdp) { (void)xdp; return false; }
+static inline void xdp_buff_set_frag_pfmemalloc(struct xdp_buff *xdp) { (void)xdp; }
+static inline unsigned int xdp_buff_get_skb_flags(const struct xdp_buff *xdp) { (void)xdp; return 0; }
+static inline u32 xsk_buff_alloc_batch(struct xsk_buff_pool *pool, struct xdp_buff **xdp, u32 max) { (void)pool; (void)xdp; (void)max; return 0; }
+static inline void xsk_buff_set_size(struct xdp_buff *xdp, u32 size) { if (xdp) xdp->data_end = (u8 *)xdp->data + size; }
+static inline int xsk_pool_dma_map(struct xsk_buff_pool *pool, struct device *dev, unsigned long attrs) { (void)pool; (void)dev; (void)attrs; return 0; }
+static inline void xsk_pool_dma_unmap(struct xsk_buff_pool *pool, unsigned long attrs) { (void)pool; (void)attrs; }
+static inline u32 xsk_pool_get_headroom(struct xsk_buff_pool *pool) { (void)pool; return 0; }
+static inline u32 xsk_tx_peek_release_desc_batch(struct xsk_buff_pool *pool, u32 max) { (void)pool; (void)max; return 0; }
+static inline bool xdp_frame_has_frags(const struct xdp_frame *frame) { (void)frame; return false; }
+static inline unsigned int xdp_get_frame_len(const struct xdp_frame *frame) { return frame ? frame->len : 0; }
+static inline struct skb_shared_info *xdp_get_shared_info_from_frame(struct xdp_frame *frame) { (void)frame; return NULL; }
+static inline struct xdp_frame *xdp_convert_buff_to_frame(struct xdp_buff *xdp) { (void)xdp; return NULL; }
+static inline u32 bpf_prog_run_xdp(const struct bpf_prog *prog, struct xdp_buff *xdp) { (void)prog; (void)xdp; return 2; }
+static inline int xdp_do_redirect(struct net_device *dev, struct xdp_buff *xdp, struct bpf_prog *prog) { (void)dev; (void)xdp; (void)prog; return -EOPNOTSUPP; }
+static inline void bpf_warn_invalid_xdp_action(struct net_device *dev, struct bpf_prog *prog, u32 act) { (void)dev; (void)prog; (void)act; }
+static inline void trace_xdp_exception(const struct net_device *dev, const struct bpf_prog *prog, u32 act) { (void)dev; (void)prog; (void)act; }
+static inline void xdp_features_set_redirect_target(struct net_device *dev, bool support_sg) { (void)dev; (void)support_sg; }
+static inline void xdp_features_clear_redirect_target(struct net_device *dev) { (void)dev; }
+static inline u32  xsk_pool_get_rx_frame_size(struct xsk_buff_pool *pool) { (void)pool; return 2048; }
+static inline void xsk_pool_set_rxq_info(struct xsk_buff_pool *pool, struct xdp_rxq_info *rxq) { (void)pool; (void)rxq; }
+static inline bool xsk_uses_need_wakeup(struct xsk_buff_pool *pool) { (void)pool; return false; }
+static inline void xsk_set_tx_need_wakeup(struct xsk_buff_pool *pool) { (void)pool; }
+static inline void xsk_tx_completed(struct xsk_buff_pool *pool, u32 nb_entries) { (void)pool; (void)nb_entries; }
+struct xdp_desc { u64 addr; u32 len; u32 options; };
+struct xsk_tx_metadata_compl { u64 *tx_timestamp; };
+struct xsk_tx_metadata {
+    u64 flags;
+    union {
+        struct { u16 csum_start; u16 csum_offset; u64 launch_time; } request;
+        struct { u64 tx_timestamp; } completion;
+    };
+};
+struct xsk_tx_metadata_ops {
+    void (*tmo_request_timestamp)(void *priv);
+    u64  (*tmo_fill_timestamp)(void *priv);
+    void (*tmo_request_checksum)(u16 csum_start, u16 csum_offset, void *priv);
+    void (*tmo_request_launch_time)(u64 launch_time, void *priv);
+};
+enum xdp_rss_hash_type {
+    XDP_RSS_TYPE_NONE = 0,
+    XDP_RSS_TYPE_L2,
+    XDP_RSS_TYPE_L3_IPV4,
+    XDP_RSS_TYPE_L3_IPV6,
+    XDP_RSS_TYPE_L3_IPV6_EX,
+    XDP_RSS_TYPE_L4_IPV4_TCP,
+    XDP_RSS_TYPE_L4_IPV4_UDP,
+    XDP_RSS_TYPE_L4_IPV6_TCP,
+    XDP_RSS_TYPE_L4_IPV6_UDP,
+    XDP_RSS_TYPE_L4_IPV6_TCP_EX,
+    XDP_RSS_TYPE_L4_IPV6_UDP_EX,
+};
+struct xdp_md { u32 data; u32 data_end; };
+struct xdp_metadata_ops {
+    int (*xmo_rx_timestamp)(const struct xdp_md *ctx, u64 *timestamp);
+    int (*xmo_rx_hash)(const struct xdp_md *ctx, u32 *hash, enum xdp_rss_hash_type *rss_type);
+};
+#define XSK_CHECK_PRIV_TYPE(t) do {} while (0)
+static inline struct xdp_buff *xsk_buff_alloc(struct xsk_buff_pool *pool) { (void)pool; return NULL; }
+static inline void xsk_buff_free(struct xdp_buff *xdp) { (void)xdp; }
+static inline dma_addr_t xsk_buff_xdp_get_dma(struct xdp_buff *xdp) { (void)xdp; return 0; }
+static inline void xsk_buff_dma_sync_for_cpu(struct xdp_buff *xdp) { (void)xdp; }
+static inline dma_addr_t xsk_buff_raw_get_dma(struct xsk_buff_pool *pool, u64 addr) { (void)pool; (void)addr; return 0; }
+static inline void xsk_buff_raw_dma_sync_for_device(struct xsk_buff_pool *pool, dma_addr_t dma, size_t size) { (void)pool; (void)dma; (void)size; }
+static inline struct xsk_tx_metadata *xsk_buff_get_metadata(struct xsk_buff_pool *pool, u64 addr) { (void)pool; (void)addr; return NULL; }
+static inline void xsk_tx_metadata_request(const struct xsk_tx_metadata *meta, const struct xsk_tx_metadata_ops *ops, void *priv) { (void)meta; (void)ops; (void)priv; }
+static inline void xsk_tx_metadata_to_compl(struct xsk_tx_metadata *meta, struct xsk_tx_metadata_compl *compl) { (void)meta; (void)compl; }
+static inline bool xsk_tx_peek_desc(struct xsk_buff_pool *pool, struct xdp_desc *desc) { (void)pool; (void)desc; return false; }
+static inline void xsk_tx_release(struct xsk_buff_pool *pool) { (void)pool; }
+static inline void xsk_set_rx_need_wakeup(struct xsk_buff_pool *pool) { (void)pool; }
+static inline void xsk_clear_rx_need_wakeup(struct xsk_buff_pool *pool) { (void)pool; }
+static inline struct xsk_buff_pool *xsk_get_pool_from_qid(struct net_device *dev, u16 qid) { (void)dev; (void)qid; return NULL; }
+
+struct tc_mqprio_caps { bool validate_queue_counts; };
+struct tc_mqprio_qopt { u8 num_tc; u8 prio_tc_map[16]; u8 hw; u16 count[16]; u16 offset[16]; };
+struct tc_mqprio_qopt_offload {
+    struct tc_mqprio_qopt qopt;
+    u16 mode;
+    u16 shaper;
+    u32 flags;
+    u32 preemptible_tcs;
+    u64 min_rate[16];
+    u64 max_rate[16];
+    struct netlink_ext_ack *extack;
+};
+#define TC_MQPRIO_HW_OFFLOAD_TCS 1
+enum tc_taprio_qopt_cmd { TAPRIO_CMD_REPLACE = 0, TAPRIO_CMD_DESTROY, TAPRIO_CMD_STATS, TAPRIO_CMD_QUEUE_STATS };
+#define TC_TAPRIO_CMD_SET_GATES 0
+struct tc_taprio_sched_entry { u8 command; u32 gate_mask; u32 interval; };
+struct tc_taprio_qopt_stats { u64 window_drops; u64 tx_overruns; };
+struct tc_taprio_qopt_queue_stats { int queue; struct tc_taprio_qopt_stats stats; };
+struct tc_taprio_qopt_offload {
+    enum tc_taprio_qopt_cmd cmd;
+    struct tc_mqprio_qopt_offload mqprio;
+    struct netlink_ext_ack *extack;
+    ktime_t base_time;
+    u64 cycle_time;
+    u64 cycle_time_extension;
+    u32 max_sdu[16];
+    size_t num_entries;
+    union {
+        struct tc_taprio_qopt_stats stats;
+        struct tc_taprio_qopt_queue_stats queue_stats;
+    };
+    struct tc_taprio_sched_entry entries[];
+};
+
+struct ethtool_mmsv { struct net_device *dev; bool pmac_enabled; };
+enum ethtool_mmsv_event {
+    ETHTOOL_MMSV_LD_SENT_VERIFY_MPACKET = 0,
+    ETHTOOL_MMSV_LP_SENT_VERIFY_MPACKET,
+    ETHTOOL_MMSV_LP_SENT_RESPONSE_MPACKET,
+};
+static inline void ethtool_mmsv_event_handle(struct ethtool_mmsv *mmsv, enum ethtool_mmsv_event event) { (void)mmsv; (void)event; }
+static inline void ethtool_mmsv_link_state_handle(struct ethtool_mmsv *mmsv, bool up) { (void)mmsv; (void)up; }
+static inline void ethtool_mmsv_stop(struct ethtool_mmsv *mmsv) { (void)mmsv; }
+
+enum tc_setup_type {
+    TC_QUERY_CAPS = 0,
+    TC_SETUP_QDISC_MQPRIO,
+    TC_SETUP_CLSU32,
+    TC_SETUP_CLSFLOWER,
+    TC_SETUP_CLSMATCHALL,
+    TC_SETUP_CLSBPF,
+    TC_SETUP_BLOCK,
+    TC_SETUP_QDISC_CBS,
+    TC_SETUP_QDISC_RED,
+    TC_SETUP_QDISC_PRIO,
+    TC_SETUP_QDISC_MQ,
+    TC_SETUP_QDISC_ETF,
+    TC_SETUP_QDISC_TAPRIO,
+    TC_SETUP_QDISC_ETS,
+    TC_SETUP_QDISC_GRED,
+    TC_SETUP_QDISC_TBF,
+    TC_SETUP_QDISC_FIFO,
+    TC_SETUP_QDISC_HTB,
+};
+enum flow_cls_command { FLOW_CLS_REPLACE = 0, FLOW_CLS_DESTROY, FLOW_CLS_STATS };
+enum flow_dissector_key_id {
+    FLOW_DISSECTOR_KEY_CONTROL = 0,
+    FLOW_DISSECTOR_KEY_BASIC,
+    FLOW_DISSECTOR_KEY_ETH_ADDRS,
+    FLOW_DISSECTOR_KEY_VLAN,
+    FLOW_DISSECTOR_KEY_IPV4_ADDRS,
+    FLOW_DISSECTOR_KEY_IPV6_ADDRS,
+    FLOW_DISSECTOR_KEY_PORTS,
+};
+struct flow_dissector { u64 used_keys; };
+struct flow_match { struct flow_dissector *dissector; void *mask; void *key; };
+struct flow_rule { struct flow_match match; };
+struct flow_cls_common_offload { u32 chain_index; u16 protocol; u32 prio; struct netlink_ext_ack *extack; };
+struct flow_cls_offload {
+    struct flow_cls_common_offload common;
+    enum flow_cls_command command;
+    unsigned long cookie;
+    struct flow_rule *rule;
+    u32 classid;
+};
+struct flow_dissector_key_eth_addrs { u8 dst[6]; u8 src[6]; };
+struct flow_match_eth_addrs { struct flow_dissector_key_eth_addrs *key, *mask; };
+struct flow_dissector_key_basic { __be16 n_proto; u8 ip_proto; u8 padding; };
+struct flow_match_basic { struct flow_dissector_key_basic *key, *mask; };
+struct flow_dissector_key_vlan { u16 vlan_id:12, vlan_dei:1, vlan_priority:3; __be16 vlan_tpid; };
+struct flow_match_vlan { struct flow_dissector_key_vlan *key, *mask; };
+static inline struct flow_rule *flow_cls_offload_flow_rule(struct flow_cls_offload *f) { return f->rule; }
+static inline bool flow_rule_match_key(const struct flow_rule *rule, enum flow_dissector_key_id key) { (void)rule; (void)key; return false; }
+static inline bool flow_rule_match_has_control_flags(struct flow_rule *rule, struct netlink_ext_ack *extack) { (void)rule; (void)extack; return false; }
+static inline void flow_rule_match_eth_addrs(const struct flow_rule *rule, struct flow_match_eth_addrs *out) { (void)rule; memset(out, 0, sizeof(*out)); }
+static inline void flow_rule_match_basic(const struct flow_rule *rule, struct flow_match_basic *out) { (void)rule; memset(out, 0, sizeof(*out)); }
+static inline void flow_rule_match_vlan(const struct flow_rule *rule, struct flow_match_vlan *out) { (void)rule; memset(out, 0, sizeof(*out)); }
+static inline bool tc_cls_can_offload_and_chain0(const struct net_device *dev, struct flow_cls_common_offload *common) { (void)dev; (void)common; return false; }
+static inline int  tc_classid_to_hwtc(struct net_device *dev, u32 classid) { (void)dev; (void)classid; return -EINVAL; }
+typedef int flow_setup_cb_t(enum tc_setup_type type, void *type_data, void *cb_priv);
+static inline int  flow_block_cb_setup_simple(void *f, struct list_head *driver_list, flow_setup_cb_t *cb, void *cb_ident, void *cb_priv, bool ingress_only) {
+    (void)f; (void)driver_list; (void)cb; (void)cb_ident; (void)cb_priv; (void)ingress_only; return -EOPNOTSUPP;
+}
+struct tc_cbs_qopt_offload { bool enable; s32 queue; s32 hicredit; s32 locredit; s32 idleslope; s32 sendslope; };
+struct tc_etf_qopt_offload { bool enable; s32 queue; };
+struct tc_query_caps_base { enum tc_setup_type type; void *caps; };
+struct tc_taprio_caps { bool supports_queue_max_sdu; bool gate_mask_per_txq; bool broken_mqprio; };
+struct ifla_vf_info { u32 vf; u8 mac[32]; u32 vlan; u32 qos; u32 spoofchk; u32 linkstate; u32 min_tx_rate; u32 max_tx_rate; u32 trusted; __be16 vlan_proto; };
+struct ndmsg;
+struct nlattr;
+struct sctphdr { __be16 source; __be16 dest; __be32 vtag; __le32 checksum; } __packed;
+static inline void xdp_frame_bulk_init(struct xdp_frame_bulk *bq) { if (bq) bq->count = 0; }
+static inline void xdp_return_frame_bulk(struct xdp_frame *xdpf, struct xdp_frame_bulk *bq) { (void)xdpf; (void)bq; }
+static inline void xdp_flush_frame_bulk(struct xdp_frame_bulk *bq) { (void)bq; }
+static inline void xdp_return_frame(struct xdp_frame *xdpf) { (void)xdpf; }
+static inline void xdp_return_frame_rx_napi(struct xdp_frame *xdpf) { (void)xdpf; }
+static inline void xdp_do_flush(void) {}
+static inline bool xdp_rxq_info_is_reg(struct xdp_rxq_info *xdp_rxq) { (void)xdp_rxq; return false; }
+static inline int  xdp_rxq_info_reg(struct xdp_rxq_info *xdp_rxq, struct net_device *dev, u32 qidx, unsigned int napi_id) {
+    (void)xdp_rxq; (void)dev; (void)qidx; (void)napi_id; return 0;
+}
+static inline void xdp_rxq_info_unreg(struct xdp_rxq_info *xdp_rxq) { (void)xdp_rxq; }
+static inline int  xdp_rxq_info_reg_mem_model(struct xdp_rxq_info *xdp_rxq, int type, void *allocator) {
+    (void)xdp_rxq; (void)type; (void)allocator; return 0;
+}
+static inline void xdp_rxq_info_unreg_mem_model(struct xdp_rxq_info *xdp_rxq) { (void)xdp_rxq; }
+static inline void xdp_rxq_info_attach_page_pool(struct xdp_rxq_info *xdp_rxq, struct page_pool *pool) {
+    (void)xdp_rxq; (void)pool;
+}
+static inline void xdp_rxq_info_detach_mem_model(struct xdp_rxq_info *xdp_rxq) { (void)xdp_rxq; }
+static inline void bpf_prog_put(struct bpf_prog *prog) { (void)prog; }
+#define MEM_TYPE_PAGE_SHARED 0
+#define MEM_TYPE_PAGE_ORDER0 1
+#define MEM_TYPE_PAGE_POOL   2
+#define MEM_TYPE_XSK_BUFF_POOL 3
+#define XDP_PACKET_HEADROOM  256
+#define XDP_PASS 2
+#define XDP_DROP 1
+#define XDP_TX   3
+#define XDP_REDIRECT 4
+#define XDP_ABORTED 0
+#define XDP_XMIT_FLUSH 0x01
+#define XDP_SETUP_PROG 0
+#define XDP_SETUP_XSK_POOL 2
+#define NETDEV_XDP_ACT_BASIC BIT(0)
+#define NETDEV_XDP_ACT_REDIRECT BIT(1)
+#define NETDEV_XDP_ACT_NDO_XMIT BIT(2)
+#define NETDEV_XDP_ACT_XSK_ZEROCOPY BIT(3)
+#define NETDEV_XDP_ACT_RX_SG BIT(5)
+#define NETDEV_XDP_ACT_NDO_XMIT_SG BIT(6)
+
 /* PCI constants & structures */
 #define PCI_STD_NUM_BARS        6
+#define DEVICE_COUNT_RESOURCE   11
 #define PCI_ANY_ID              (~0u)
 #define PCI_VENDOR_ID_INTEL     0x8086
 #define PCI_VENDOR_ID_VMWARE    0x15ad
@@ -1869,14 +2680,67 @@ static inline int dma_set_coherent_mask(struct device *dev, u64 mask) { return d
 #define PCI_L1SS_CTL1_PCIPM_L1_2 0x00000002
 #define PCI_L1SS_CTL1_ASPM_L1_1  0x00000004
 #define PCI_L1SS_CTL1_ASPM_L1_2  0x00000008
+#define PCI_VENDOR_ID_AMD       0x1022
+#define PCI_VENDOR_ID_TRIDENT   0x1023
+#define PCI_VENDOR_ID_TTTECH    0x0357
+#define PCI_VENDOR_ID_DLINK     0x1186
+#define PCI_VENDOR_ID_AT        0x1259
+#define PCI_VENDOR_ID_LINKSYS   0x1737
+#define PCI_VENDOR_ID_NVIDIA    0x10de
+#define PCI_VENDOR_ID_MARVELL   0x11ab
+#define PCI_VENDOR_ID_SYSKONNECT 0x1148
+#define PCI_VENDOR_ID_ATTANSIC  0x1969
+#define PCI_VENDOR_ID_REDHAT_QUMRANET 0x1af4
+#define PCI_VENDOR_ID_VIA       0x1106
+#define PCI_VENDOR_ID_COMPEX    0x11f6
+#define PCI_VENDOR_ID_KTI       0x8e2e
+#define PCI_VENDOR_ID_NETVIN    0x4a14
+#define PCI_VENDOR_ID_WINBOND2  0x1050
+#define PCI_VENDOR_ID_SURECOM   0x10bd
+#define PCI_VENDOR_ID_HOLTEK    0x12c3
+#define PCI_VENDOR_ID_PROLAN    0x12c3
+#define PCI_VENDOR_ID_DELL      0x1028
+#define PCI_VENDOR_ID_HP        0x103c
+#define PCI_VENDOR_ID_GIGABYTE  0x1458
+#define PCI_VENDOR_ID_NCUBE     0x10ff
+#define PCI_VENDOR_ID_USR       0x16ec
+#define PCI_VENDOR_ID_ADAPTEC2  0x9005
+#define PCI_VENDOR_ID_LINKSYS_EG1032 0x1737
+#define PCIBIOS_SUCCESSFUL      0
+#define PCI_SLOT(devfn)         (((devfn) >> 3) & 0x1f)
+#define PCI_FUNC(devfn)         ((devfn) & 0x07)
+
+#define PCI_DEVICE_ID_AMD_LANCE      0x2000
+#define PCI_DEVICE_ID_AMD_LANCE_HOME 0x2001
+#define PCI_DEVICE_ID_REALTEK_8139   0x8139
+#define PCI_DEVICE_ID_REALTEK_8129   0x8129
+#define PCI_DEVICE_ID_REALTEK_8169   0x8169
+#define PCI_DEVICE_ID_VMWARE_VMXNET3 0x07b0
+#define PCI_DEVICE_ID_TTTECH_MC322   0x000a
+#define PCI_SUBDEVICE_ID_AT_2700FX   0x2701
+#define PCI_SUBDEVICE_ID_AT_2701FX   0x2703
+
+#define PCI_CLASS_NETWORK_ETHERNET 0x0200
+#define PCI_CLASS_NETWORK_OTHER    0x0280
+#define PCI_BASE_CLASS_NETWORK     0x02
+
+#define PCI_DEVICE_SUB(vend, dev, subvend, subdev) \
+    .vendor = (vend), .device = (dev), \
+    .subvendor = (subvend), .subdevice = (subdev)
+#define PCI_VDEVICE(vend, dev) \
+    .vendor = PCI_VENDOR_ID_##vend, .device = (dev), \
+    .subvendor = PCI_ANY_ID, .subdevice = PCI_ANY_ID
 
 #define PCI_COMMAND             0x04
 #define PCI_COMMAND_IO          0x0001
 #define PCI_COMMAND_MEMORY      0x0002
 #define PCI_COMMAND_MASTER      0x0004
 #define PCI_COMMAND_INVALIDATE  0x0010
+#define PCI_COMMAND_SERR        0x0100
 #define PCI_COMMAND_INTX_DISABLE 0x0400
 #define PCI_STATUS              0x06
+#define PCI_STATUS_ERROR_BITS   0xf900
+#define PCI_CLASS_REVISION      0x08
 #define PCI_CACHE_LINE_SIZE     0x0c
 #define PCI_LATENCY_TIMER       0x0d
 #define PCI_HEADER_TYPE         0x0e
@@ -1888,14 +2752,34 @@ static inline int dma_set_coherent_mask(struct device *dev, u64 mask) { return d
 #define PCI_INTERRUPT_LINE      0x3c
 #define PCI_CAP_ID_PM           0x01
 #define PCI_CAP_ID_PCIX         0x07
+#define PCI_CAP_ID_VNDR         0x09
 #define PCI_CAP_ID_EXP          0x10
 #define PCI_X_CMD               2
 #define PCI_X_CMD_MAX_READ      0x000c
 #define PCI_X_CMD_MAX_SPLIT     0x0070
 #define PCI_X_CMD_DPERR_E       0x0001
 #define PCI_EXP_DEVCTL          8
+#define PCI_EXP_DEVCTL_CERE     0x0001
+#define PCI_EXP_DEVCTL_NFERE    0x0002
+#define PCI_EXP_DEVCTL_FERE     0x0004
+#define PCI_EXP_DEVCTL_URRE     0x0008
 #define PCI_EXP_DEVCTL_READRQ   0x7000
 #define PCI_EXP_DEVCTL_NOSNOOP_EN 0x0800
+#define PCI_EXP_DEVSTA          10
+#define PCI_EXP_DEVSTA_CED      0x0001
+#define PCI_EXP_DEVSTA_NFED     0x0002
+#define PCI_EXP_DEVSTA_FED      0x0004
+#define PCI_EXP_DEVSTA_URD      0x0008
+#define PCI_EXT_CAP_ID_ERR      0x01
+#define PCI_EXT_CAP_ID_SRIOV    0x10
+#define PCI_ERR_UNCOR_STATUS    4
+#define PCI_ERR_UNCOR_SEVER     12
+#define PCI_ERR_UNC_DLP         0x00000010
+#define PCI_ERR_UNC_FCP         0x00002000
+#define PCI_MSIX_ENTRY_SIZE     16
+#define PCI_MSIX_ENTRY_VECTOR_CTRL 12
+#define PCI_MSIX_ENTRY_CTRL_MASKBIT 1
+#define PCI_DEV_FLAGS_MSI_INTX_DISABLE_BUG (1 << 0)
 #define PCI_EXP_LNKCTL          16
 #define PCI_EXP_LNKCTL_ASPMC    0x0003
 #define PCI_EXP_LNKCTL_ASPM_L0S 0x0001
@@ -1916,7 +2800,13 @@ static inline int dma_set_coherent_mask(struct device *dev, u64 mask) { return d
 #define PCI_SLOT(devfn)         (((devfn) >> 3) & 0x1f)
 #define PCI_FUNC(devfn)         ((devfn) & 0x07)
 #define PCI_DEVFN(slot, func)   ((((slot) & 0x1f) << 3) | ((func) & 0x07))
-struct msix_entry { u32 vector; u16 entry; };
+#define PCI_LTR_VALUE_MASK      0x000003ff
+#define PCI_LTR_SCALE_SHIFT     10
+#define PCI_LTR_SCALE_MASK      0x00001c00
+
+#define PM_QOS_DEFAULT_VALUE (-1)
+#define PM_QOS_CPU_LATENCY_DEFAULT_VALUE (2000 * USEC_PER_SEC)
+static inline void cpu_latency_qos_update_request(struct pm_qos_request *req, s32 new_value) { (void)req; (void)new_value; }
 
 #define IORESOURCE_IO           0x00000100
 #define IORESOURCE_MEM          0x00000200
@@ -1926,9 +2816,12 @@ struct msix_entry { u32 vector; u16 entry; };
 #define PCI_D3hot               3
 #define PCI_D3cold              4
 #define PCI_UNKNOWN             5
-#define PCI_ERS_RESULT_NEED_RESET 2
-#define PCI_ERS_RESULT_RECOVERED  3
-#define PCI_ERS_RESULT_DISCONNECT 4
+#define PCI_ERS_RESULT_CAN_RECOVER 1
+#define PCI_ERS_RESULT_NEED_RESET  2
+#define PCI_ERS_RESULT_RECOVERED   3
+#define PCI_ERS_RESULT_DISCONNECT  4
+#define pci_channel_io_normal       0
+#define pci_channel_io_frozen       1
 #define pci_channel_io_perm_failure 2
 
 #define PCI_DEVICE(vend, dev) \
@@ -1976,7 +2869,15 @@ struct pci_dev {
     unsigned int  irq;
     u16           dev_flags;
     u8            pcie_cap;
+    u8            pm_cap;
+    unsigned int  d3hot_delay;
     bool          is_pcie;
+    bool          pme_poll;
+    bool          msi_enabled;
+    bool          msix_enabled;
+    bool          is_virtfn;
+    bool          multifunction;
+    int           cfg_size;
     struct pci_resource resource[6];
 };
 
@@ -1984,27 +2885,48 @@ struct pci_error_handlers {
     pci_ers_result_t (*error_detected)(struct pci_dev *dev, pci_channel_state_t error);
     pci_ers_result_t (*mmio_enabled)(struct pci_dev *dev);
     pci_ers_result_t (*slot_reset)(struct pci_dev *dev);
+    void (*reset_prepare)(struct pci_dev *dev);
+    void (*reset_done)(struct pci_dev *dev);
     void (*resume)(struct pci_dev *dev);
 };
 
 struct dev_pm_ops {
+    int (*prepare)(struct device *dev);
+    void (*complete)(struct device *dev);
     int (*suspend)(struct device *dev);
     int (*resume)(struct device *dev);
     int (*freeze)(struct device *dev);
     int (*thaw)(struct device *dev);
     int (*poweroff)(struct device *dev);
     int (*restore)(struct device *dev);
+    int (*runtime_suspend)(struct device *dev);
+    int (*runtime_resume)(struct device *dev);
+    int (*runtime_idle)(struct device *dev);
 };
 #define DEFINE_SIMPLE_DEV_PM_OPS(name, suspend_fn, resume_fn) \
-    const struct dev_pm_ops name __maybe_unused = { .suspend = (suspend_fn), .resume = (resume_fn) }
+    const struct dev_pm_ops name __maybe_unused = { 0 }
 #define SIMPLE_DEV_PM_OPS(name, suspend_fn, resume_fn) \
-    const struct dev_pm_ops name __maybe_unused = { .suspend = (suspend_fn), .resume = (resume_fn) }
+    const struct dev_pm_ops name __maybe_unused = { 0 }
 #define pm_sleep_ptr(ptr) NULL
 static inline bool dev_is_pci(const struct device *dev) { (void)dev; return true; }
 static inline pci_power_t pci_choose_state(struct pci_dev *dev, pm_message_t state) {
     (void)dev; (void)state; return PCI_D3hot;
 }
+#define _DEFINE_DEV_PM_OPS(name, s, r, rs, rr, ri) \
+    const struct dev_pm_ops name __maybe_unused = { .suspend = (s), .resume = (r) }
+#define DEFINE_RUNTIME_DEV_PM_OPS(name, s, r, i) \
+    const struct dev_pm_ops name __maybe_unused = { .runtime_suspend = (s), .runtime_resume = (r), .runtime_idle = (i) }
+#define RUNTIME_PM_OPS(s, r, i) .runtime_suspend = (s), .runtime_resume = (r), .runtime_idle = (i),
+#define SET_RUNTIME_PM_OPS(s, r, i) .runtime_suspend = (s), .runtime_resume = (r), .runtime_idle = (i),
+#define SET_SYSTEM_SLEEP_PM_OPS(s, r) .suspend = (s), .resume = (r),
+#define SYSTEM_SLEEP_PM_OPS(s, r) .suspend = (s), .resume = (r),
+#define NOIRQ_SYSTEM_SLEEP_PM_OPS(s, r) .suspend = (s), .resume = (r),
+#define pm_ptr(ptr) NULL
+#define DPM_FLAG_SMART_PREPARE BIT(1)
+#define DPM_FLAG_NO_DIRECT_COMPLETE BIT(0)
+static inline void dev_pm_set_driver_flags(struct device *dev, u32 flags) { (void)dev; (void)flags; }
 struct device_driver {
+    const char *name;
     const struct dev_pm_ops *pm;
     void (*coredump)(struct device *dev);
 };
@@ -2018,6 +2940,7 @@ struct pci_driver {
     int  (*suspend)(struct pci_dev *dev, pm_message_t state);
     int  (*resume)(struct pci_dev *dev);
     void (*shutdown)(struct pci_dev *dev);
+    int  (*sriov_configure)(struct pci_dev *dev, int num_vfs);
     const struct pci_error_handlers *err_handler;
     struct device_driver driver;
 };
@@ -2031,6 +2954,9 @@ void pci_set_master(struct pci_dev *dev);
 void pci_clear_master(struct pci_dev *dev);
 int  pci_select_bars(struct pci_dev *dev, unsigned long flags);
 int  pci_request_selected_regions(struct pci_dev *dev, int bars, const char *res_name);
+static inline int pci_request_selected_regions_exclusive(struct pci_dev *dev, int bars, const char *res_name) {
+    return pci_request_selected_regions(dev, bars, res_name);
+}
 void pci_release_selected_regions(struct pci_dev *dev, int bars);
 int  pci_request_regions(struct pci_dev *dev, const char *res_name);
 void pci_release_regions(struct pci_dev *dev);
@@ -2038,7 +2964,15 @@ static inline int  pci_request_region(struct pci_dev *pdev, int bar, const char 
     (void)pdev; (void)bar; (void)res_name; return 0;
 }
 static inline void pci_release_region(struct pci_dev *pdev, int bar) { (void)pdev; (void)bar; }
+static inline int pci_request_mem_regions(struct pci_dev *pdev, const char *name) { return pci_request_regions(pdev, name); }
+static inline void pci_release_mem_regions(struct pci_dev *pdev) { pci_release_regions(pdev); }
 void __iomem *pci_ioremap_bar(struct pci_dev *pdev, int bar);
+void __iomem *pci_iomap(struct pci_dev *pdev, int bar, unsigned long maxlen);
+void pci_iounmap(struct pci_dev *pdev, void __iomem *addr);
+static inline void __iomem *pci_iomap_range(struct pci_dev *pdev, int bar, unsigned long offset, unsigned long maxlen) {
+    void __iomem *base = pci_iomap(pdev, bar, maxlen);
+    return base ? (void __iomem *)((u8 __iomem *)base + offset) : NULL;
+}
 int  pci_read_config_byte(const struct pci_dev *dev, int where, u8 *val);
 int  pci_read_config_word(const struct pci_dev *dev, int where, u16 *val);
 int  pci_read_config_dword(const struct pci_dev *dev, int where, u32 *val);
@@ -2046,6 +2980,19 @@ int  pci_write_config_byte(const struct pci_dev *dev, int where, u8 val);
 int  pci_write_config_word(const struct pci_dev *dev, int where, u16 val);
 int  pci_write_config_dword(const struct pci_dev *dev, int where, u32 val);
 int  pci_find_capability(struct pci_dev *dev, int cap);
+int  pci_find_next_capability(struct pci_dev *dev, u8 pos, int cap);
+static inline bool pci_is_enabled(struct pci_dev *pdev) { (void)pdev; return true; }
+static inline int  pci_enable_sriov(struct pci_dev *dev, int nr_virtfn) { (void)dev; (void)nr_virtfn; return -EOPNOTSUPP; }
+static inline void pci_disable_sriov(struct pci_dev *dev) { (void)dev; }
+static inline int  pci_vfs_assigned(struct pci_dev *dev) { (void)dev; return 0; }
+static inline int  pci_iov_vf_id(struct pci_dev *dev) { (void)dev; return -EINVAL; }
+static inline void *pci_iov_get_pf_drvdata(struct pci_dev *dev, struct pci_driver *driver) { (void)dev; (void)driver; return ERR_PTR(-ENODEV); }
+static inline const struct cpumask *pci_irq_get_affinity(struct pci_dev *pdev, int vec) { (void)pdev; (void)vec; return cpumask_of(0); }
+static inline int  pci_alloc_irq_vectors_affinity(struct pci_dev *dev, unsigned int min_v, unsigned int max_v, unsigned int flags, struct irq_affinity *affd) {
+    (void)affd;
+    (void)dev; (void)min_v; (void)max_v;
+    return (flags & (1 << 0)) ? 1 : -ENOSPC;
+}
 int  pci_set_mwi(struct pci_dev *dev);
 void pci_clear_mwi(struct pci_dev *dev);
 int  pci_save_state(struct pci_dev *dev);
@@ -2075,25 +3022,15 @@ static inline int pcie_capability_clear_and_set_word(struct pci_dev *dev, int po
     if (r) return r;
     return pcie_capability_write_word(dev, pos, (u16)((val & ~clear) | set));
 }
-static inline void __iomem *pci_iomap(struct pci_dev *dev, int bar, unsigned long maxlen) {
-    (void)maxlen;
-    return pci_ioremap_bar(dev, bar);
-}
-static inline void pci_iounmap(struct pci_dev *dev, void __iomem *p) { (void)dev; (void)p; }
 static inline struct pci_dev *pci_upstream_bridge(struct pci_dev *dev) { (void)dev; return NULL; }
-static inline int pci_enable_msi(struct pci_dev *dev) { (void)dev; return -EOPNOTSUPP; }
-static inline void pci_disable_msi(struct pci_dev *dev) { (void)dev; }
 static inline int pci_find_ext_capability(struct pci_dev *dev, int cap) { (void)dev; (void)cap; return 0; }
 static inline int pci_assign_resource(struct pci_dev *dev, int i) { (void)dev; (void)i; return 0; }
 static inline int pcim_request_all_regions(struct pci_dev *pdev, const char *name) { (void)pdev; (void)name; return 0; }
 static inline void __iomem *pcim_iomap(struct pci_dev *pdev, int bar, unsigned long maxlen) {
-    (void)maxlen; return pci_ioremap_bar(pdev, bar);
+    return pci_iomap(pdev, bar, maxlen);
 }
 static inline struct pci_dev *pcie_find_root_port(struct pci_dev *dev) { (void)dev; return NULL; }
 static inline bool pci_pme_capable(struct pci_dev *dev, pci_power_t state) { (void)dev; (void)state; return false; }
-static inline int pci_enable_msix_range(struct pci_dev *dev, struct msix_entry *entries, int minvec, int maxvec) {
-    (void)dev; (void)entries; (void)minvec; (void)maxvec; return -EOPNOTSUPP;
-}
 static inline int pci_reset_function(struct pci_dev *dev) { (void)dev; return 0; }
 static inline void pci_lock_rescan_remove(void) {}
 static inline void pci_unlock_rescan_remove(void) {}
@@ -2113,12 +3050,39 @@ static inline unsigned int pci_rescan_bus(struct pci_bus *bus) { (void)bus; retu
 #define pci_info(pdev, fmt, ...) dev_info(&(pdev)->dev, fmt, ##__VA_ARGS__)
 #define pci_warn(pdev, fmt, ...) dev_warn(&(pdev)->dev, fmt, ##__VA_ARGS__)
 #define pci_err(pdev, fmt, ...)  dev_err(&(pdev)->dev, fmt, ##__VA_ARGS__)
-#define PCIE_LINK_STATE_L0S  BIT(0)
-#define PCIE_LINK_STATE_L1   BIT(1)
+static inline int pcie_set_readrq(struct pci_dev *dev, int rq) { (void)dev; (void)rq; return 0; }
+static inline int pcie_get_readrq(struct pci_dev *dev) { (void)dev; return 512; }
+static inline ssize_t pci_read_vpd_any(struct pci_dev *dev, unsigned int pos, unsigned int count, void *buf) {
+    (void)dev; (void)pos; (void)count; (void)buf; return -ENODEV;
+}
+static inline ssize_t pci_write_vpd_any(struct pci_dev *dev, unsigned int pos, unsigned int count, const void *buf) {
+    (void)dev; (void)pos; (void)count; (void)buf; return -ENODEV;
+}
+static inline int pci_reset_bus(struct pci_dev *dev) { (void)dev; return 0; }
+static inline u16 pci_status_get_and_clear_errors(struct pci_dev *pdev) { (void)pdev; return 0; }
+static inline int pci_domain_nr(struct pci_bus *bus) { (void)bus; return 0; }
+static inline u16 pci_dev_id(struct pci_dev *dev) { return (u16)(((u16)(dev->bus ? dev->bus->number : 0) << 8) | (dev->devfn & 0xff)); }
+static inline int pcim_set_mwi(struct pci_dev *pdev) { return pci_set_mwi(pdev); }
+static inline void __iomem *pcim_iomap_region(struct pci_dev *pdev, int bar, const char *name) {
+    (void)name;
+    void __iomem *p = pci_iomap(pdev, bar, 0);
+    return p ? p : ERR_PTR(-ENOMEM);
+}
+static inline bool pci_dev_msi_enabled(struct pci_dev *pci_dev) { (void)pci_dev; return false; }
+#define PCIE_LINK_STATE_L0S   BIT(0)
+#define PCIE_LINK_STATE_L1    BIT(1)
 #define PCIE_LINK_STATE_CLKPM BIT(2)
+#define PCIE_LINK_STATE_L1_1  BIT(3)
+#define PCIE_LINK_STATE_L1_2  BIT(4)
 static inline int pci_disable_link_state(struct pci_dev *pdev, int state) {
     (void)pdev; (void)state; return 0;
 }
+static inline int pci_disable_link_state_locked(struct pci_dev *pdev, int state) {
+    (void)pdev; (void)state; return 0;
+}
+static inline int  pci_enable_ptm(struct pci_dev *dev, u8 *granularity) { (void)dev; if (granularity) *granularity = 0; return -EOPNOTSUPP; }
+static inline void pci_disable_ptm(struct pci_dev *dev) { (void)dev; }
+static inline void pcie_print_link_status(struct pci_dev *dev) { (void)dev; }
 static inline int pcix_get_mmrbc(struct pci_dev *dev) { (void)dev; return 512; }
 static inline int pcix_set_mmrbc(struct pci_dev *dev, int mmrbc) { (void)dev; (void)mmrbc; return 0; }
 
@@ -2137,6 +3101,41 @@ static inline struct pci_dev *pci_get_device(unsigned int vendor, unsigned int d
 }
 static inline void pci_dev_put(struct pci_dev *dev) { (void)dev; }
 static inline struct pci_dev *pci_dev_get(struct pci_dev *dev) { return dev; }
+static inline int   pci_pcie_cap(struct pci_dev *dev) { return dev ? (int)dev->pcie_cap : 0; }
+static inline int   pci_enable_msi(struct pci_dev *dev) { (void)dev; return -ENOSPC; }
+static inline void  pci_disable_msi(struct pci_dev *dev) { (void)dev; }
+static inline int   pci_msi_enabled(void) { return 0; }
+static inline int   pci_enable_msix_range(struct pci_dev *dev, struct msix_entry *entries, int minvec, int maxvec) {
+    (void)dev; (void)entries; (void)minvec; (void)maxvec; return -ENOSPC;
+}
+static inline int   pci_enable_msix_exact(struct pci_dev *dev, struct msix_entry *entries, int nvec) {
+    (void)dev; (void)entries; (void)nvec; return -ENOSPC;
+}
+static inline void  pci_disable_msix(struct pci_dev *dev) { (void)dev; }
+static inline int   pci_prepare_to_sleep(struct pci_dev *dev) { (void)dev; return 0; }
+static inline bool  pm_suspend_via_firmware(void) { return false; }
+static inline bool  pm_runtime_suspended(struct device *dev) { (void)dev; return false; }
+static inline int   pm_runtime_get_sync(struct device *dev) { (void)dev; return 0; }
+static inline int   pm_runtime_get_noresume(struct device *dev) { (void)dev; return 0; }
+static inline int   pm_runtime_put(struct device *dev) { (void)dev; return 0; }
+static inline int   pm_runtime_put_sync(struct device *dev) { (void)dev; return 0; }
+static inline int   pm_runtime_put_noidle(struct device *dev) { (void)dev; return 0; }
+static inline int   pm_runtime_resume(struct device *dev) { (void)dev; return 0; }
+static inline int   pm_runtime_resume_and_get(struct device *dev) { (void)dev; return 0; }
+static inline int   pm_runtime_idle(struct device *dev) { (void)dev; return 0; }
+static inline bool  pm_runtime_active(struct device *dev) { (void)dev; return true; }
+static inline int   pm_request_resume(struct device *dev) { (void)dev; return 0; }
+static inline int   pm_schedule_suspend(struct device *dev, unsigned int delay) { (void)dev; (void)delay; return 0; }
+static inline void  pm_runtime_allow(struct device *dev) { (void)dev; }
+static inline void  pm_runtime_forbid(struct device *dev) { (void)dev; }
+static inline void  pm_runtime_set_active(struct device *dev) { (void)dev; }
+static inline void  pm_runtime_enable(struct device *dev) { (void)dev; }
+static inline void  pm_runtime_disable(struct device *dev) { (void)dev; }
+static inline void  pm_runtime_mark_last_busy(struct device *dev) { (void)dev; }
+static inline void  pm_runtime_put_autosuspend(struct device *dev) { (void)dev; }
+static inline void  pm_runtime_set_autosuspend_delay(struct device *dev, int delay) { (void)dev; (void)delay; }
+static inline void  pm_runtime_use_autosuspend(struct device *dev) { (void)dev; }
+static inline void  pm_runtime_dont_use_autosuspend(struct device *dev) { (void)dev; }
 #define to_pci_dev(n) container_of(n, struct pci_dev, dev)
 static inline int pci_wake_from_d3(struct pci_dev *dev, bool enable) { (void)dev; (void)enable; return 0; }
 enum system_states { SYSTEM_BOOTING = 0, SYSTEM_RUNNING = 1, SYSTEM_POWER_OFF = 2 };
@@ -2144,7 +3143,10 @@ static const enum system_states system_state = SYSTEM_RUNNING;
 static inline const char *pci_name(const struct pci_dev *pdev) { return dev_name(&pdev->dev); }
 static inline int pci_dev_run_wake(struct pci_dev *dev) { (void)dev; return 0; }
 static inline void device_set_wakeup_enable(struct device *dev, bool enable) { (void)dev; (void)enable; }
+static inline int  device_wakeup_enable(struct device *dev) { (void)dev; return 0; }
 static inline void device_init_wakeup(struct device *dev, bool val) { (void)dev; (void)val; }
+static inline bool pci_device_is_present(struct pci_dev *pdev) { (void)pdev; return true; }
+static inline bool device_can_wakeup(struct device *dev) { (void)dev; return false; }
 static inline bool device_may_wakeup(struct device *dev) { (void)dev; return false; }
 
 /* --------------------------------------------------------------------------
@@ -2155,6 +3157,10 @@ static inline bool device_may_wakeup(struct device *dev) { (void)dev; return fal
 #define IRQ_WAKE_THREAD 2
 #define IRQF_SHARED     0x00000080
 #define IRQF_ONESHOT    0x00002000
+#define IRQ_NONE     0
+#define IRQ_HANDLED  1
+#define IRQ_RETVAL(x) ((x) ? IRQ_HANDLED : IRQ_NONE)
+#define IRQF_NO_THREAD  0x00010000
 
 typedef irqreturn_t (*irq_handler_t)(int irq, void *dev_id);
 
@@ -2165,6 +3171,17 @@ void free_irq(unsigned int irq, void *dev_id);
 void synchronize_irq(unsigned int irq);
 void disable_irq(unsigned int irq);
 void enable_irq(unsigned int irq);
+static inline void disable_irq_nosync(unsigned int irq) { disable_irq(irq); }
+static inline void disable_irq_nosync_lockdep(unsigned int irq) { disable_irq(irq); }
+static inline void enable_irq_lockdep(unsigned int irq) { enable_irq(irq); }
+static inline void disable_irq_nosync_lockdep_irqsave(unsigned int irq, unsigned long *flags) {
+    *flags = 0; disable_irq(irq);
+}
+static inline void enable_irq_lockdep_irqrestore(unsigned int irq, unsigned long *flags) {
+    (void)flags; enable_irq(irq);
+}
+static inline unsigned long probe_irq_on(void) { return 0; }
+static inline int probe_irq_off(unsigned long val) { (void)val; return 11; }
 
 /* --------------------------------------------------------------------------
  * Module / param / reboot / capability stubs
@@ -2199,6 +3216,7 @@ typedef void (*dde_exitcall_t)(void);
 #define module_param_array_named(name, array, type, nump, perm)
 #define MODULE_FIRMWARE(fw)
 #define MODULE_IMPORT_NS(ns)
+#define MODULE_SOFTDEP(dep)
 #define module_pci_driver(drv) \
     static int __init __dde_pci_init_##drv(void) { return pci_register_driver(&(drv)); } \
     static void __exit __dde_pci_exit_##drv(void) { pci_unregister_driver(&(drv)); } \
@@ -2222,15 +3240,28 @@ static inline int unregister_reboot_notifier(struct notifier_block *nb) { (void)
  * Networking: Ethernet, IP/TCP/UDP headers, sk_buff, net_device, NAPI, ethtool
  * -------------------------------------------------------------------------- */
 #define ETH_ALEN         6
+#define ETH_TLEN         2
 #define ETH_HLEN         14
 #define ETH_ZLEN         60
 #define ETH_DATA_LEN     1500
 #define ETH_FRAME_LEN    1514
 #define ETH_FCS_LEN      4
+#define ETH_MIN_MTU      68
+#define ETH_MAX_MTU      0xFFFFU
+#define IP_MAX_MTU       0xFFFFU
+#define UDP_MAX_SEGMENTS 64
+#define NETDEV_RSS_KEY_LEN 40
+#define GSO_BY_FRAGS     0xFFFF
+#define IFF_LIVE_ADDR_CHANGE 0x100000
+#define IFF_TX_SKB_NO_LINEAR 0x200000
+#define XPS_CPUS         0
 #define VLAN_HLEN        4
 #define VLAN_ETH_HLEN    18
+#define VLAN_ETH_FRAME_LEN 1518
 #define VLAN_N_VID       4096
 #define VLAN_VID_MASK    0x0fff
+#define VLAN_PRIO_MASK   0xe000
+#define VLAN_PRIO_SHIFT  13
 #define ETH_P_IP         0x0800
 #define ETH_P_ARP        0x0806
 #define ETH_P_802_3_MIN  0x0600
@@ -2243,6 +3274,7 @@ static inline int unregister_reboot_notifier(struct notifier_block *nb) { (void)
 #define IPPROTO_ICMP     1
 #define IPPROTO_TCP      6
 #define IPPROTO_UDP      17
+#define IPPROTO_RAW      255
 #define NET_IP_ALIGN     2
 #define NET_SKB_PAD      64
 #define SKB_DATA_ALIGN(X) ALIGN(X, SMP_CACHE_BYTES)
@@ -2266,6 +3298,14 @@ static inline int unregister_reboot_notifier(struct notifier_block *nb) { (void)
 #define IFF_MULTICAST    0x1000
 #define IFF_UNICAST_FLT  0x20000
 #define IFF_SUPP_NOFCS   0x80000
+#define PACKET_HOST      0
+#define PACKET_BROADCAST 1
+#define PACKET_MULTICAST 2
+#define PACKET_OTHERHOST 3
+#define NET_ADDR_PERM    0
+#define NET_ADDR_RANDOM  1
+#define NET_ADDR_STOLEN  2
+#define NET_ADDR_SET     3
 
 #define NETIF_F_SG                  BIT_ULL(0)
 #define NETIF_F_IP_CSUM             BIT_ULL(1)
@@ -2277,13 +3317,42 @@ static inline int unregister_reboot_notifier(struct notifier_block *nb) { (void)
 #define NETIF_F_HW_VLAN_CTAG_RX     BIT_ULL(8)
 #define NETIF_F_HW_VLAN_CTAG_FILTER BIT_ULL(9)
 #define NETIF_F_RXCSUM              BIT_ULL(14)
+#define NETIF_F_LRO                 BIT_ULL(15)
 #define NETIF_F_TSO                 BIT_ULL(16)
+#define NETIF_F_TSO_ECN             BIT_ULL(17)
 #define NETIF_F_TSO6                BIT_ULL(18)
+#define NETIF_F_ALL_TSO             (NETIF_F_TSO | NETIF_F_TSO_ECN | NETIF_F_TSO6)
+#define NETIF_F_CSUM_MASK           (NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM | NETIF_F_HW_CSUM)
+#define NETIF_F_GSO_UDP_TUNNEL      BIT_ULL(20)
+#define NETIF_F_GSO_UDP_TUNNEL_CSUM BIT_ULL(21)
+#define NETIF_F_GSO_GRE             BIT_ULL(22)
+#define NETIF_F_GSO_GRE_CSUM        BIT_ULL(23)
+#define NETIF_F_GSO_IPXIP4          BIT_ULL(24)
+#define NETIF_F_RXHASH              BIT_ULL(25)
 #define NETIF_F_RXFCS               BIT_ULL(26)
 #define NETIF_F_RXALL               BIT_ULL(27)
+#define NETIF_F_GSO_IPXIP6          BIT_ULL(28)
+#define NETIF_F_GSO_PARTIAL         BIT_ULL(29)
+#define NETIF_F_GSO_UDP_L4          BIT_ULL(30)
+#define NETIF_F_SCTP_CRC            BIT_ULL(31)
+#define NETIF_F_NTUPLE              BIT_ULL(32)
+#define NETIF_F_TSO_MANGLEID        BIT_ULL(33)
+#define NETIF_F_HW_TC               BIT_ULL(34)
+#define NETIF_F_LOOPBACK            BIT_ULL(35)
+#define AF_UNSPEC                   0
+#define NAPI_POLL_WEIGHT            64
+#define SKB_GSO_TCPV4               (1 << 0)
+#define SKB_GSO_TCPV6               (1 << 4)
+#define SKB_GSO_UDP_TUNNEL          (1 << 10)
+#define SKB_GSO_UDP_TUNNEL_CSUM     (1 << 11)
+#define SKB_GSO_UDP_L4              (1 << 12)
 #define NETIF_F_GSO                 BIT_ULL(11)
 #define NETIF_F_GRO                 BIT_ULL(14)
-#define NETIF_F_HW_TC               BIT_ULL(28)
+#define NETIF_F_GRO_HW              BIT_ULL(36)
+#define NETIF_F_GSO_ROBUST          BIT_ULL(37)
+#define SKB_GSO_DODGY               (1 << 1)
+#define SKB_GSO_TCP_ECN             (1 << 2)
+#define SKB_GSO_UDP                 (1 << 5)
 
 #define NETIF_MSG_DRV       0x0001
 #define NETIF_MSG_PROBE     0x0002
@@ -2313,22 +3382,42 @@ static inline int unregister_reboot_notifier(struct notifier_block *nb) { (void)
 #define netif_msg_tx_done(p) 0
 #define netif_msg_tx_queued(p) 0
 #define netif_msg_intr(p)    0
+#define netif_msg_pktdata(p) 0
 #define netif_msg_hw(p)      0
 #define netif_msg_wol(p)     0
 
+#define netdev_printk(level, dev, fmt, ...) printk("NET: " fmt, ##__VA_ARGS__)
 #define netdev_err(dev, fmt, ...)    printk("NET ERR: " fmt, ##__VA_ARGS__)
 #define netdev_warn(dev, fmt, ...)   printk("NET WRN: " fmt, ##__VA_ARGS__)
+#define netdev_warn_once(dev, fmt, ...) netdev_warn(dev, fmt, ##__VA_ARGS__)
+#define netdev_err_once(dev, fmt, ...)  netdev_err(dev, fmt, ##__VA_ARGS__)
+#define netdev_notice(dev, fmt, ...) printk("NET NTC: " fmt, ##__VA_ARGS__)
+#define netdev_notice_once(dev, fmt, ...) netdev_notice(dev, fmt, ##__VA_ARGS__)
 #define netdev_info(dev, fmt, ...)   printk("NET INF: " fmt, ##__VA_ARGS__)
 #define netdev_dbg(dev, fmt, ...)    do { if (0) printk(fmt, ##__VA_ARGS__); } while (0)
+#define net_err_ratelimited(fmt, ...) printk("NET ERR: " fmt, ##__VA_ARGS__)
+#define net_warn_ratelimited(fmt, ...) printk("NET WRN: " fmt, ##__VA_ARGS__)
+#define netdev_WARN(dev, fmt, ...)   ({ printk("NET WARN: " fmt, ##__VA_ARGS__); 1; })
+#define netdev_WARN_ONCE(dev, fmt, ...) netdev_WARN(dev, fmt, ##__VA_ARGS__)
 #define netif_err(p, t, d, fmt, ...)  netdev_err(d, fmt, ##__VA_ARGS__)
 #define netif_warn(p, t, d, fmt, ...) netdev_warn(d, fmt, ##__VA_ARGS__)
+#define netif_notice(p, t, d, fmt, ...) netdev_notice(d, fmt, ##__VA_ARGS__)
 #define netif_info(p, t, d, fmt, ...) netdev_info(d, fmt, ##__VA_ARGS__)
 #define netif_dbg(p, t, d, fmt, ...)  netdev_dbg(d, fmt, ##__VA_ARGS__)
+#define netif_printk(priv, type, level, dev, fmt, ...) do { (void)(priv); (void)(dev); if (0) printk(fmt, ##__VA_ARGS__); } while (0)
 
 struct ethhdr {
     unsigned char h_dest[ETH_ALEN];
     unsigned char h_source[ETH_ALEN];
     __be16        h_proto;
+} __packed;
+
+struct vlan_ethhdr {
+    unsigned char h_dest[ETH_ALEN];
+    unsigned char h_source[ETH_ALEN];
+    __be16        h_vlan_proto;
+    __be16        h_vlan_TCI;
+    __be16        h_vlan_encapsulated_proto;
 } __packed;
 
 struct iphdr {
@@ -2395,12 +3484,16 @@ struct skb_shared_info {
     unsigned short gso_size;
     unsigned short gso_segs;
     unsigned int   gso_type;
+    unsigned int   xdp_frags_size;
+    u8             tx_flags;
+    struct skb_shared_hwtstamps hwtstamps;
     struct sk_buff *frag_list;
     skb_frag_t     frags[MAX_SKB_FRAGS];
 };
 
 struct net_device;
 
+struct sock { u32 sk_tsflags; };
 struct sk_buff {
     union {
         struct {
@@ -2410,6 +3503,7 @@ struct sk_buff {
         struct list_head list;
     };
     struct net_device *dev;
+    struct sock       *sk;
     unsigned char     *head;
     unsigned char     *data;
     unsigned char     *tail;
@@ -2421,16 +3515,23 @@ struct sk_buff {
     u16                queue_mapping;
     __be16             protocol;
     u8                 ip_summed;
+    u8                 csum_level;
+    u8                 pkt_type;
+    bool               encapsulation;
     __wsum             csum;
     u16                csum_start;
     u16                csum_offset;
     u16                network_header;
     u16                transport_header;
     u16                mac_header;
+    u16                inner_mac_header;
+    u16                inner_network_header;
+    u16                inner_transport_header;
     u16                vlan_tci;
     __be16             vlan_proto;
     bool               vlan_present;
     bool               no_fcs;
+    ktime_t            tstamp;
     atomic_t           users;
     char               cb[48] __aligned(8);
     struct skb_shared_info shinfo;
@@ -2440,6 +3541,15 @@ static inline struct sk_buff *skb_get(struct sk_buff *skb) {
     if (skb) atomic_inc(&skb->users);
     return skb;
 }
+static inline void *xdp_data_hard_end(const struct xdp_buff *xdp) {
+    return (u8 *)xdp->data_hard_start + xdp->frame_sz - SKB_DATA_ALIGN(sizeof(struct skb_shared_info));
+}
+static inline struct skb_shared_info *xdp_get_shared_info_from_buff(const struct xdp_buff *xdp) {
+    return (struct skb_shared_info *)xdp_data_hard_end(xdp);
+}
+static inline void xdp_update_skb_frags_info(struct sk_buff *skb, u8 nr_frags, unsigned int size, unsigned int truesize, unsigned int flags) {
+    (void)flags; skb->shinfo.nr_frags = nr_frags; skb->data_len += size; skb->len += size; skb->truesize += truesize;
+}
 
 static inline struct skb_shared_info *skb_shinfo(const struct sk_buff *skb) {
     return (struct skb_shared_info *)&skb->shinfo;
@@ -2448,8 +3558,6 @@ static inline unsigned int skb_headlen(const struct sk_buff *skb) { return skb->
 static inline bool skb_is_nonlinear(const struct sk_buff *skb) { return skb->data_len != 0; }
 static inline bool skb_is_gso(const struct sk_buff *skb) { return skb->shinfo.gso_size != 0; }
 static inline bool skb_is_gso_v6(const struct sk_buff *skb) { (void)skb; return false; }
-#define SKB_GSO_TCPV4 BIT(0)
-#define SKB_GSO_TCPV6 BIT(4)
 static inline struct sk_buff *skb_gso_segment(struct sk_buff *skb, netdev_features_t features) {
     (void)features; return skb;
 }
@@ -2479,6 +3587,8 @@ static inline void tso_build_data(const struct sk_buff *skb, struct tso_t *tso, 
 }
 static inline int tso_count_descs(const struct sk_buff *skb) { (void)skb; return 1; }
 static inline unsigned int skb_frag_size(const skb_frag_t *frag) { return frag->size; }
+static inline void skb_frag_size_set(skb_frag_t *frag, unsigned int size) { frag->size = size; }
+static inline void __skb_frag_unref(skb_frag_t *frag, bool recycle) { (void)recycle; if (frag && frag->page) put_page(frag->page); }
 static inline struct page *skb_frag_page(const skb_frag_t *frag) { return frag->page; }
 static inline u32 skb_frag_off(const skb_frag_t *frag) { return frag->offset; }
 static inline void *skb_frag_address(const skb_frag_t *frag) {
@@ -2486,17 +3596,21 @@ static inline void *skb_frag_address(const skb_frag_t *frag) {
 }
 static inline bool skb_has_frag_list(const struct sk_buff *skb) { return skb->shinfo.frag_list != NULL; }
 static inline void skb_mark_not_on_list(struct sk_buff *skb) { skb->next = NULL; }
-static inline int skb_to_sgvec(struct sk_buff *skb, struct scatterlist *sg, int offset, int len) {
-    (void)skb; (void)sg; (void)offset; (void)len; return 1;
-}
+int skb_to_sgvec(struct sk_buff *skb, struct scatterlist *sg, int offset, int len);
 static inline void ip_send_check(struct iphdr *iph) { (void)iph; }
+static inline void *skb_frag_address_safe(const skb_frag_t *frag) {
+    return skb_frag_address(frag);
+}
 static inline dma_addr_t skb_frag_dma_map(struct device *dev, const skb_frag_t *f, size_t offset, size_t size, enum dma_data_direction dir) {
     return dma_map_page(dev, f->page, f->offset + offset, size, dir);
 }
+static inline void skb_frag_fill_page_desc(skb_frag_t *frag, struct page *page, int off, int size) {
+    frag->page = page;
+    frag->offset = (u32)off;
+    frag->size = (u32)size;
+}
 static inline void skb_fill_page_desc(struct sk_buff *skb, int i, struct page *page, int off, int size) {
-    skb->shinfo.frags[i].page = page;
-    skb->shinfo.frags[i].offset = (u32)off;
-    skb->shinfo.frags[i].size = (u32)size;
+    skb_frag_fill_page_desc(&skb->shinfo.frags[i], page, off, size);
     skb->shinfo.nr_frags = (unsigned short)(i + 1);
 }
 static inline void skb_add_rx_frag(struct sk_buff *skb, int i, struct page *page, int off, int size, unsigned int truesize) {
@@ -2544,10 +3658,51 @@ static inline void skb_set_mac_header(struct sk_buff *skb, const int offset) {
 static inline void skb_reset_mac_header(struct sk_buff *skb) {
     skb->mac_header = (u16)(skb->data - skb->head);
 }
+static inline void skb_set_transport_header(struct sk_buff *skb, const int offset) {
+    skb->transport_header = (u16)((skb->data - skb->head) + offset);
+}
+static inline void skb_set_inner_protocol(struct sk_buff *skb, __be16 proto) { (void)skb; (void)proto; }
+static inline unsigned int skb_headroom(const struct sk_buff *skb) { return (unsigned int)(skb->data - skb->head); }
+static inline void skb_orphan(struct sk_buff *skb) { (void)skb; }
+static inline void skb_dst_drop(struct sk_buff *skb) { (void)skb; }
+static inline void nf_reset_ct(struct sk_buff *skb) { (void)skb; }
+static inline bool skb_partial_csum_set(struct sk_buff *skb, u16 start, u16 off) {
+    skb->ip_summed = CHECKSUM_PARTIAL;
+    skb->csum_start = (u16)(skb_headroom(skb) + start);
+    skb->csum_offset = off;
+    return true;
+}
+static inline bool skb_can_coalesce(struct sk_buff *skb, int i, const struct page *page, int off) {
+    (void)skb; (void)i; (void)page; (void)off; return false;
+}
+static inline void skb_coalesce_rx_frag(struct sk_buff *skb, int i, int size, unsigned int truesize) {
+    skb->shinfo.frags[i].size += (u32)size;
+    skb->len += (unsigned int)size;
+    skb->data_len += (unsigned int)size;
+    skb->truesize += truesize;
+}
+static inline __be16 dev_parse_header_protocol(const struct sk_buff *skb) { return skb->protocol; }
+struct flow_keys_basic {
+    struct { u16 n_proto; u8 ip_proto; } basic;
+    struct { u16 thoff; } control;
+};
+static inline bool skb_flow_dissect_flow_keys_basic(const void *net, const struct sk_buff *skb,
+                                                    struct flow_keys_basic *flow, const void *data,
+                                                    __be16 proto, int nhoff, int hlen, unsigned int flags) {
+    (void)net; (void)skb; (void)data; (void)nhoff; (void)hlen; (void)flags;
+    if (flow) { memset(flow, 0, sizeof(*flow)); flow->basic.n_proto = proto; }
+    return false;
+}
+struct scatterlist;
+int  skb_to_sgvec(struct sk_buff *skb, struct scatterlist *sg, int offset, int len);
+bool skb_page_frag_refill(unsigned int sz, struct page_frag *pfrag, gfp_t gfp);
+static inline void *napi_alloc_frag(unsigned int fragsz) { return kmalloc(fragsz, GFP_ATOMIC | __GFP_ZERO); }
+static inline struct ethhdr *eth_hdr(const struct sk_buff *skb) { return (struct ethhdr *)skb_mac_header(skb); }
 static inline void *skb_pull(struct sk_buff *skb, unsigned int len) {
     skb->len -= len;
     return skb->data += len;
 }
+static inline void *__skb_pull(struct sk_buff *skb, unsigned int len) { return skb_pull(skb, len); }
 static inline void skb_trim(struct sk_buff *skb, unsigned int len) {
     if (skb->len > len) {
         skb->len = len;
@@ -2570,6 +3725,38 @@ static inline void skb_copy_from_linear_data_offset(const struct sk_buff *skb, c
 static inline int pskb_expand_head(struct sk_buff *skb, int nhead, int ntail, gfp_t gfp_mask) {
     (void)skb; (void)nhead; (void)ntail; (void)gfp_mask; return 0;
 }
+static inline unsigned char *skb_end_pointer(const struct sk_buff *skb) { return skb->end; }
+static inline void skb_clear_hash(struct sk_buff *skb) { (void)skb; }
+static inline void skb_copy_hash(struct sk_buff *to, const struct sk_buff *from) { (void)to; (void)from; }
+static inline void __vlan_hwaccel_clear_tag(struct sk_buff *skb) { skb->vlan_present = false; skb->vlan_tci = 0; }
+static inline void __vlan_hwaccel_copy_tag(struct sk_buff *dst, const struct sk_buff *src) {
+    dst->vlan_present = src->vlan_present; dst->vlan_tci = src->vlan_tci; dst->vlan_proto = src->vlan_proto;
+}
+static inline void skb_copy_to_linear_data_offset(struct sk_buff *skb, const int offset, const void *from, const unsigned int len) {
+    memcpy(skb->data + offset, from, len);
+}
+static inline int skb_tailroom(const struct sk_buff *skb) {
+    return skb_is_nonlinear(skb) ? 0 : (int)(skb->end - skb->tail);
+}
+static inline struct skb_shared_hwtstamps *skb_hwtstamps(struct sk_buff *skb) {
+    return &skb->shinfo.hwtstamps;
+}
+static inline void skb_tstamp_tx(struct sk_buff *orig_skb, struct skb_shared_hwtstamps *hwtstamps) {
+    (void)orig_skb; (void)hwtstamps;
+}
+enum pkt_hash_types {
+    PKT_HASH_TYPE_NONE = 0,
+    PKT_HASH_TYPE_L2,
+    PKT_HASH_TYPE_L3,
+    PKT_HASH_TYPE_L4,
+};
+static inline void skb_set_hash(struct sk_buff *skb, u32 hash, enum pkt_hash_types type) {
+    (void)skb; (void)hash; (void)type;
+}
+static inline void netdev_rss_key_fill(void *buffer, size_t len) {
+    u8 *b = (u8 *)buffer;
+    for (size_t i = 0; i < len; i++) b[i] = (u8)(0x6d ^ (i * 37));
+}
 static inline int skb_put_padto(struct sk_buff *skb, unsigned int len) {
     if (skb->len < len) {
         unsigned int pad = len - skb->len;
@@ -2578,6 +3765,18 @@ static inline int skb_put_padto(struct sk_buff *skb, unsigned int len) {
     }
     return 0;
 }
+static inline int __skb_put_padto(struct sk_buff *skb, unsigned int len, bool free_on_error) {
+    (void)free_on_error; return skb_put_padto(skb, len);
+}
+static inline int skb_padto(struct sk_buff *skb, unsigned int len) {
+    return skb_put_padto(skb, len);
+}
+static inline void *skb_header_pointer(const struct sk_buff *skb, int offset, int len, void *buffer) {
+    (void)buffer;
+    if (offset < 0 || (unsigned int)(offset + len) > skb_headlen(skb)) return NULL;
+    return skb->data + offset;
+}
+static inline bool skb_transport_header_was_set(const struct sk_buff *skb) { return skb->transport_header != 0; }
 static inline int skb_pad(struct sk_buff *skb, int pad) {
     if (pad > 0) memset(skb->tail, 0, (size_t)pad);
     return 0;
@@ -2585,18 +3784,30 @@ static inline int skb_pad(struct sk_buff *skb, int pad) {
 static inline int eth_skb_pad(struct sk_buff *skb) { return skb_put_padto(skb, ETH_ZLEN); }
 static inline int skb_cow_head(struct sk_buff *skb, unsigned int headroom) { (void)skb; (void)headroom; return 0; }
 static inline int skb_checksum_start_offset(const struct sk_buff *skb) { return skb->csum_start; }
+static inline unsigned char *skb_checksum_start(const struct sk_buff *skb) { return skb->head + skb->csum_start; }
+static inline bool skb_csum_is_sctp(const struct sk_buff *skb) { (void)skb; return false; }
+static inline int skb_checksum_help(struct sk_buff *skb) { (void)skb; return 0; }
+static inline void skb_metadata_set(struct sk_buff *skb, u8 metasize) { (void)skb; (void)metasize; }
+static inline void skb_txtime_consumed(struct sk_buff *skb) { (void)skb; }
+static inline void csum_replace_by_diff(__sum16 *sum, __wsum diff) { (void)sum; (void)diff; }
 static inline unsigned char *skb_network_header(const struct sk_buff *skb) { return skb->head + skb->network_header; }
 static inline unsigned char *skb_transport_header(const struct sk_buff *skb) { return skb->head + skb->transport_header; }
+static inline unsigned char *skb_inner_network_header(const struct sk_buff *skb) { return skb->head + skb->inner_network_header; }
+static inline unsigned char *skb_inner_transport_header(const struct sk_buff *skb) { return skb->head + skb->inner_transport_header; }
 static inline int skb_network_offset(const struct sk_buff *skb) { return (int)(skb_network_header(skb) - skb->data); }
 static inline int skb_transport_offset(const struct sk_buff *skb) { return (int)(skb_transport_header(skb) - skb->data); }
+static inline int skb_inner_transport_offset(const struct sk_buff *skb) { return (int)(skb_inner_transport_header(skb) - skb->data); }
 static inline int skb_network_header_len(const struct sk_buff *skb) { return skb->transport_header - skb->network_header; }
 static inline struct iphdr *ip_hdr(const struct sk_buff *skb) { return (struct iphdr *)skb_network_header(skb); }
+static inline struct iphdr *inner_ip_hdr(const struct sk_buff *skb) { return (struct iphdr *)skb_inner_network_header(skb); }
 static inline struct ipv6hdr *ipv6_hdr(const struct sk_buff *skb) { return (struct ipv6hdr *)skb_network_header(skb); }
+static inline struct ipv6hdr *inner_ipv6_hdr(const struct sk_buff *skb) { return (struct ipv6hdr *)skb_inner_network_header(skb); }
 static inline struct tcphdr *tcp_hdr(const struct sk_buff *skb) { return (struct tcphdr *)skb_transport_header(skb); }
 static inline struct udphdr *udp_hdr(const struct sk_buff *skb) { return (struct udphdr *)skb_transport_header(skb); }
-static inline unsigned int skb_headroom(const struct sk_buff *skb) { return (unsigned int)(skb->data - skb->head); }
-static inline int skb_tailroom(const struct sk_buff *skb) { return (int)(skb->end - skb->tail); }
+static inline struct tcphdr *inner_tcp_hdr(const struct sk_buff *skb) { return (struct tcphdr *)skb_inner_transport_header(skb); }
+static inline unsigned int ip_hdrlen(const struct sk_buff *skb) { return ip_hdr(skb)->ihl * 4; }
 static inline unsigned int tcp_hdrlen(const struct sk_buff *skb) { return tcp_hdr(skb)->doff * 4; }
+static inline unsigned int inner_tcp_hdrlen(const struct sk_buff *skb) { return inner_tcp_hdr(skb)->doff * 4; }
 static inline int skb_tcp_all_headers(const struct sk_buff *skb) {
     return skb_transport_offset(skb) + (int)tcp_hdrlen(skb);
 }
@@ -2608,7 +3819,6 @@ static inline void skb_checksum_none_assert(const struct sk_buff *skb) { (void)s
 static inline void skb_postpush_rcsum(struct sk_buff *skb, const void *start, unsigned int len) {
     (void)skb; (void)start; (void)len;
 }
-static inline int skb_checksum_help(struct sk_buff *skb) { (void)skb; return 0; }
 static inline void skb_record_rx_queue(struct sk_buff *skb, u16 rx_queue) { (void)skb; (void)rx_queue; }
 static inline bool skb_vlan_tag_present(const struct sk_buff *skb) { return skb->vlan_present; }
 static inline u16 skb_vlan_tag_get(const struct sk_buff *skb) { return skb->vlan_tci; }
@@ -2623,6 +3833,14 @@ static inline int skb_header_cloned(const struct sk_buff *skb) { (void)skb; retu
 static inline int skb_linearize(struct sk_buff *skb) { (void)skb; return 0; }
 static inline int __skb_linearize(struct sk_buff *skb) { (void)skb; return 0; }
 static inline void skb_tx_timestamp(struct sk_buff *skb) { (void)skb; }
+static inline bool skb_defer_rx_timestamp(struct sk_buff *skb) { (void)skb; return false; }
+static inline unsigned long schedule_timeout_uninterruptible(signed long timeout) {
+    if (timeout > 0) msleep((unsigned int)jiffies_to_msecs((unsigned long)timeout));
+    return 0;
+}
+static inline unsigned long schedule_timeout_interruptible(signed long timeout) {
+    return schedule_timeout_uninterruptible(timeout);
+}
 
 struct sk_buff *__alloc_skb(unsigned int size, gfp_t gfp_mask, int flags, int node);
 struct sk_buff *alloc_skb(unsigned int size, gfp_t priority);
@@ -2657,6 +3875,12 @@ static inline struct sk_buff *skb_realloc_headroom(struct sk_buff *skb, unsigned
     nskb->protocol = skb->protocol;
     return nskb;
 }
+static inline struct sk_buff *__netdev_alloc_skb_ip_align(struct net_device *dev, unsigned int length, gfp_t gfp) {
+    (void)gfp; return netdev_alloc_skb_ip_align(dev, length);
+}
+static inline struct sk_buff *__netdev_alloc_skb(struct net_device *dev, unsigned int length, gfp_t gfp) {
+    (void)gfp; return netdev_alloc_skb(dev, length);
+}
 struct sk_buff *napi_alloc_skb(void *napi, unsigned int length);
 struct sk_buff *build_skb(void *data, unsigned int frag_size);
 static inline struct sk_buff *napi_build_skb(void *data, unsigned int frag_size) { return build_skb(data, frag_size); }
@@ -2666,6 +3890,8 @@ void dev_kfree_skb(struct sk_buff *skb);
 void dev_kfree_skb_any(struct sk_buff *skb);
 void dev_kfree_skb_irq(struct sk_buff *skb);
 void consume_skb(struct sk_buff *skb);
+static inline void dev_consume_skb_any(struct sk_buff *skb) { dev_kfree_skb(skb); }
+static inline void dev_consume_skb_irq(struct sk_buff *skb) { dev_kfree_skb(skb); }
 static inline void napi_consume_skb(struct sk_buff *skb, int budget) { (void)budget; consume_skb(skb); }
 void kfree_skb(struct sk_buff *skb);
 __be16 eth_type_trans(struct sk_buff *skb, struct net_device *dev);
@@ -2699,6 +3925,7 @@ struct napi_struct {
     struct net_device *dev;
     int              (*poll)(struct napi_struct *, int);
     int                weight;
+    unsigned int       napi_id;
     bool               enabled;
     bool               scheduled;
 };
@@ -2706,24 +3933,33 @@ struct napi_struct {
 void netif_napi_add_weight(struct net_device *dev, struct napi_struct *napi, int (*poll)(struct napi_struct *, int), int weight);
 #define netif_napi_add(dev, napi, poll) netif_napi_add_weight((dev), (napi), (poll), 64)
 #define netif_napi_add_tx(dev, napi, poll) netif_napi_add_weight((dev), (napi), (poll), 64)
+#define netif_napi_add_tx_weight(dev, napi, poll, w) netif_napi_add_weight((dev), (napi), (poll), (w))
+#define netif_napi_add_config(dev, napi, poll, idx) netif_napi_add_weight((dev), (napi), (poll), 64)
 void netif_napi_del(struct napi_struct *napi);
+static inline void __netif_napi_del(struct napi_struct *napi) { netif_napi_del(napi); }
 static inline void netif_napi_set_irq(struct napi_struct *napi, int irq) { (void)napi; (void)irq; }
 static inline void napi_free_frags(struct napi_struct *napi) { (void)napi; }
 void napi_enable(struct napi_struct *n);
+static inline void napi_enable_locked(struct napi_struct *n) { napi_enable(n); }
 void napi_disable(struct napi_struct *n);
 static inline void napi_synchronize(const struct napi_struct *n) { (void)n; }
 static inline bool napi_is_scheduled(struct napi_struct *n) { return n && n->scheduled; }
 bool napi_schedule(struct napi_struct *n);
+static inline void napi_disable_locked(struct napi_struct *n) { napi_disable(n); }
+static inline void napi_schedule_irqoff(struct napi_struct *n) { napi_schedule(n); }
 bool napi_schedule_prep(struct napi_struct *n);
 void __napi_schedule(struct napi_struct *n);
+static inline void __napi_schedule_irqoff(struct napi_struct *n) { __napi_schedule(n); }
 bool napi_complete_done(struct napi_struct *n, int work_done);
 static inline bool napi_complete(struct napi_struct *n) { return napi_complete_done(n, 0); }
+static inline bool napi_if_scheduled_mark_missed(struct napi_struct *n) { return n ? n->scheduled : false; }
 enum netdev_queue_type { NETDEV_QUEUE_TYPE_RX = 0, NETDEV_QUEUE_TYPE_TX = 1 };
 static inline void netif_queue_set_napi(struct net_device *dev, unsigned int queue_index,
                                         enum netdev_queue_type type, struct napi_struct *napi) {
     (void)dev; (void)queue_index; (void)type; (void)napi;
 }
 int  netif_receive_skb(struct sk_buff *skb);
+static inline int netif_rx(struct sk_buff *skb) { return netif_receive_skb(skb); }
 static inline void netif_receive_skb_list(struct list_head *head) {
     struct sk_buff *skb, *tmp;
     list_for_each_entry_safe(skb, tmp, head, list) {
@@ -2758,21 +3994,10 @@ struct netdev_hw_addr_list {
 #define netdev_mc_empty(dev) (netdev_mc_count(dev) == 0)
 #define netdev_for_each_mc_addr(ha, dev) list_for_each_entry(ha, &(dev)->mc.list, list)
 #define netdev_uc_count(dev) ((dev)->uc.count)
+#define netdev_uc_empty(dev) (netdev_uc_count(dev) == 0)
 #define netdev_for_each_uc_addr(ha, dev) list_for_each_entry(ha, &(dev)->uc.list, list)
 #define netdev_hw_addr_list_count(l) ((l)->count)
 #define netdev_hw_addr_list_for_each(ha, l) list_for_each_entry(ha, &(l)->list, list)
-static inline void netdev_rss_key_fill(void *buffer, size_t len) { get_random_bytes(buffer, len); }
-
-/* Minimal PTP clock structs (for drivers embedding ptp_clock_info) */
-struct ptp_clock;
-struct ptp_clock_info {
-    void *owner;
-    char name[16];
-    s32 max_adj;
-    int (*getcrosststamp)(struct ptp_clock_info *ptp, void *cts);
-    int (*gettime64)(struct ptp_clock_info *ptp, struct timespec64 *ts);
-    int (*adjtime)(struct ptp_clock_info *ptp, s64 delta);
-};
 
 struct sockaddr {
     unsigned short sa_family;
@@ -2795,6 +4020,18 @@ struct mii_ioctl_data {
 };
 static inline struct mii_ioctl_data *if_mii(struct ifreq *rq) { return (struct mii_ioctl_data *)&rq->raw; }
 
+struct rtnl_link_stats64 {
+    u64 rx_packets, tx_packets, rx_bytes, tx_bytes;
+    u64 rx_errors, tx_errors, rx_dropped, tx_dropped;
+    u64 multicast, collisions;
+    u64 rx_length_errors, rx_over_errors, rx_crc_errors;
+    u64 rx_frame_errors, rx_fifo_errors, rx_missed_errors;
+    u64 tx_aborted_errors, tx_carrier_errors, tx_fifo_errors;
+    u64 tx_heartbeat_errors, tx_window_errors;
+    u64 rx_compressed, tx_compressed, rx_nohandler;
+};
+
+struct netlink_ext_ack;
 struct net_device_ops {
     int        (*ndo_open)(struct net_device *dev);
     int        (*ndo_stop)(struct net_device *dev);
@@ -2806,13 +4043,68 @@ struct net_device_ops {
     int        (*ndo_eth_ioctl)(struct net_device *dev, struct ifreq *ifr, int cmd);
     int        (*ndo_siocdevprivate)(struct net_device *dev, struct ifreq *ifr, void *data, int cmd);
     void       (*ndo_tx_timeout)(struct net_device *dev, unsigned int txqueue);
+    struct net_device_stats *(*ndo_get_stats)(struct net_device *dev);
+    void       (*ndo_get_stats64)(struct net_device *dev, struct rtnl_link_stats64 *storage);
     int        (*ndo_vlan_rx_add_vid)(struct net_device *dev, __be16 proto, u16 vid);
     int        (*ndo_vlan_rx_kill_vid)(struct net_device *dev, __be16 proto, u16 vid);
     netdev_features_t (*ndo_fix_features)(struct net_device *dev, netdev_features_t features);
     int        (*ndo_set_features)(struct net_device *dev, netdev_features_t features);
+    netdev_features_t (*ndo_features_check)(struct sk_buff *skb, struct net_device *dev, netdev_features_t features);
+    void       (*ndo_poll_controller)(struct net_device *dev);
+    int        (*ndo_set_vf_mac)(struct net_device *dev, int queue, u8 *mac);
+    int        (*ndo_set_vf_vlan)(struct net_device *dev, int queue, u16 vlan, u8 qos, __be16 proto);
+    int        (*ndo_set_vf_rate)(struct net_device *dev, int vf, int min_tx_rate, int max_tx_rate);
+    int        (*ndo_set_vf_spoofchk)(struct net_device *dev, int vf, bool setting);
+    int        (*ndo_set_vf_trust)(struct net_device *dev, int vf, bool setting);
+    int        (*ndo_get_vf_config)(struct net_device *dev, int vf, struct ifla_vf_info *ivf);
+    int        (*ndo_fdb_add)(struct ndmsg *ndm, struct nlattr *tb[], struct net_device *dev, const unsigned char *addr, u16 vid, u16 flags, bool *added_by_user, struct netlink_ext_ack *extack);
+    int        (*ndo_setup_tc)(struct net_device *dev, enum tc_setup_type type, void *type_data);
+    int        (*ndo_bpf)(struct net_device *dev, struct netdev_bpf *bpf);
+    int        (*ndo_xdp_xmit)(struct net_device *dev, int n, struct xdp_frame **xdp, u32 flags);
+    int        (*ndo_xsk_wakeup)(struct net_device *dev, u32 queue_id, u32 flags);
+    int        (*ndo_hwtstamp_get)(struct net_device *dev, struct kernel_hwtstamp_config *config);
+    int        (*ndo_hwtstamp_set)(struct net_device *dev, struct kernel_hwtstamp_config *config, struct netlink_ext_ack *extack);
+    ktime_t    (*ndo_get_tstamp)(struct net_device *dev, const struct skb_shared_hwtstamps *hwtstamps, bool cycles);
+    int        (*ndo_get_phys_port_name)(struct net_device *dev, char *name, size_t len);
 };
 
+struct netdev_queue_stats_rx {
+    u64 bytes, packets, alloc_fail, hw_drops, hw_drop_overruns, hw_drop_ratelimits, csum_unnecessary, csum_none, csum_bad, hw_gro_packets, hw_gro_bytes, hw_gro_wire_packets, hw_gro_wire_bytes;
+};
+struct netdev_queue_stats_tx {
+    u64 bytes, packets, hw_drops, hw_drop_errors, hw_drop_ratelimits, stop, wake, csum_none, needs_csum, hw_gso_packets, hw_gso_bytes, hw_gso_wire_packets, hw_gso_wire_bytes;
+};
+struct netdev_stat_ops {
+    void (*get_queue_stats_rx)(struct net_device *dev, int idx, struct netdev_queue_stats_rx *stats);
+    void (*get_queue_stats_tx)(struct net_device *dev, int idx, struct netdev_queue_stats_tx *stats);
+    void (*get_base_stats)(struct net_device *dev, struct netdev_queue_stats_rx *rx, struct netdev_queue_stats_tx *tx);
+};
+static inline void netdev_stat_queue_sum(struct net_device *dev, int rx_start, int rx_end,
+                                         struct netdev_queue_stats_rx *rx, int tx_start, int tx_end,
+                                         struct netdev_queue_stats_tx *tx) {
+    (void)dev; (void)rx_start; (void)rx_end; (void)rx; (void)tx_start; (void)tx_end; (void)tx;
+}
+#define DEV_STATS_INC(dev, field) do { if (dev) (dev)->stats.field++; } while (0)
+#define DEV_STATS_READ(dev, field) ((dev) ? (dev)->stats.field : 0UL)
+#define rtnl_dereference(p) (p)
+static inline int register_netdevice(struct net_device *dev) { extern int register_netdev(struct net_device *); return register_netdev(dev); }
+struct failover { int dummy; };
+static inline struct failover *net_failover_create(struct net_device *standby_dev) { (void)standby_dev; return NULL; }
+static inline void net_failover_destroy(struct failover *failover) { (void)failover; }
+static inline void netdev_notify_peers(struct net_device *dev) { (void)dev; }
+static inline bool netif_is_rxfh_configured(const struct net_device *dev) { (void)dev; return false; }
+static inline int  __netif_set_xps_queue(struct net_device *dev, const unsigned long *mask, u16 index, int type) {
+    (void)dev; (void)mask; (void)index; (void)type; return 0;
+}
+
 struct ethtool_ops;
+
+struct netdev_queue {
+    struct net_device *dev;
+    spinlock_t _xmit_lock;
+    unsigned long trans_start;
+    bool stopped;
+};
 
 struct net_device {
     char name[IFNAMSIZ];
@@ -2823,22 +4115,43 @@ struct net_device {
     unsigned int min_mtu;
     unsigned int max_mtu;
     unsigned char dev_addr[MAX_ADDR_LEN];
+    unsigned char addr_assign_type;
     unsigned char addr_len;
+    unsigned short hard_header_len;
+    unsigned short needed_headroom;
     unsigned char perm_addr[MAX_ADDR_LEN];
     netdev_features_t features;
     netdev_features_t hw_features;
     netdev_features_t vlan_features;
+    netdev_features_t hw_enc_features;
+    netdev_features_t gso_partial_features;
+    netdev_features_t mpls_features;
+    u64 xdp_features;
+    bool dismantle;
+    unsigned int num_tx_queues;
+    unsigned int real_num_tx_queues;
+    unsigned int num_rx_queues;
+    unsigned int real_num_rx_queues;
     int watchdog_timeo;
     unsigned long mem_start;
     unsigned long mem_end;
     unsigned long base_addr;
     unsigned int irq;
+    unsigned int gso_max_size;
+    unsigned short gso_max_segs;
     const struct net_device_ops *netdev_ops;
     const struct ethtool_ops *ethtool_ops;
+    const struct netdev_stat_ops *stat_ops;
+    const struct xdp_metadata_ops *xdp_metadata_ops;
+    const struct xsk_tx_metadata_ops *xsk_tx_metadata_ops;
+    struct { unsigned int wol_enabled:1; } ethtool_storage, *ethtool;
     struct device dev;
     struct net_device_stats stats;
+    int pcpu_stat_type;
+    void *tstats;
     struct netdev_hw_addr_list mc;
     struct netdev_hw_addr_list uc;
+    struct netdev_queue txq;
     bool carrier_on;
     bool queue_stopped;
     bool running;
@@ -2847,15 +4160,77 @@ struct net_device {
     void *priv;
 };
 
+#define NET_NAME_UNKNOWN 0
 struct net_device *alloc_etherdev_mqs(int sizeof_priv, unsigned int txqs, unsigned int rxqs);
 #define alloc_etherdev(sizeof_priv) alloc_etherdev_mqs((sizeof_priv), 1, 1)
+#define alloc_etherdev_mq(sizeof_priv, count) alloc_etherdev_mqs((sizeof_priv), (count), (count))
+static inline struct net_device *devm_alloc_etherdev(struct device *dev, int sizeof_priv) {
+    (void)dev; return alloc_etherdev(sizeof_priv);
+}
+#define NETDEV_PCPU_STAT_TSTATS 1
+static inline void dev_sw_netstats_rx_add(struct net_device *dev, unsigned int len) {
+    if (dev) { dev->stats.rx_packets++; dev->stats.rx_bytes += len; }
+}
+static inline void dev_sw_netstats_tx_add(struct net_device *dev, unsigned int packets, unsigned int len) {
+    if (dev) { dev->stats.tx_packets += packets; dev->stats.tx_bytes += len; }
+}
+static inline void dev_fetch_sw_netstats(struct rtnl_link_stats64 *s, const void *tstats) { (void)s; (void)tstats; }
+static inline void netdev_stats_to_stats64(struct rtnl_link_stats64 *stats64, const struct net_device_stats *netdev_stats) {
+    if (!stats64 || !netdev_stats) return;
+    stats64->rx_packets = netdev_stats->rx_packets;
+    stats64->tx_packets = netdev_stats->tx_packets;
+    stats64->rx_bytes = netdev_stats->rx_bytes;
+    stats64->tx_bytes = netdev_stats->tx_bytes;
+    stats64->rx_errors = netdev_stats->rx_errors;
+    stats64->tx_errors = netdev_stats->tx_errors;
+    stats64->rx_dropped = netdev_stats->rx_dropped;
+    stats64->tx_dropped = netdev_stats->tx_dropped;
+    stats64->multicast = netdev_stats->multicast;
+    stats64->collisions = netdev_stats->collisions;
+}
+static inline void netdev_sw_irq_coalesce_default_on(struct net_device *dev) { (void)dev; }
+static inline void netdev_update_features(struct net_device *dev) { (void)dev; }
+static inline void netif_set_tso_max_size(struct net_device *dev, unsigned int size) { if (dev) dev->gso_max_size = size; }
+static inline void netif_set_tso_max_segs(struct net_device *dev, unsigned int segs) { if (dev) dev->gso_max_segs = (unsigned short)segs; }
+static inline bool __netdev_sent_queue(struct net_device *dev, unsigned int bytes, bool xmit_more) {
+    (void)dev; (void)bytes; return !xmit_more;
+}
+#define netif_subqueue_maybe_stop(dev, idx, get_desc, stop_th, start_th) \
+    (((get_desc) < (stop_th)) ? (netif_stop_subqueue((dev), (idx)), 0) : 1)
+#define netif_subqueue_completed_wake(dev, idx, pkts, bytes, get_desc, wake_th) \
+    do { (void)(pkts); (void)(bytes); if ((get_desc) >= (wake_th)) netif_wake_subqueue((dev), (idx)); } while (0)
+static inline const char *netdev_name(const struct net_device *dev) { return dev ? dev->name : "eth0"; }
+static inline void ether_setup(struct net_device *dev) {
+    dev->mtu = ETH_DATA_LEN;
+    dev->min_mtu = 68;
+    dev->max_mtu = 1500;
+    dev->addr_len = ETH_ALEN;
+    dev->flags = IFF_BROADCAST | IFF_MULTICAST;
+}
+static inline struct net_device *alloc_netdev(int sizeof_priv, const char *name,
+                                              unsigned char name_assign_type,
+                                              void (*setup)(struct net_device *)) {
+    (void)name; (void)name_assign_type;
+    struct net_device *dev = alloc_etherdev(sizeof_priv);
+    if (dev && setup) setup(dev);
+    return dev;
+}
 static inline struct net_device *alloc_netdev_dummy(int sizeof_priv) { return alloc_etherdev(sizeof_priv); }
+static inline unsigned long dev_trans_start(struct net_device *dev) { (void)dev; return dde_jiffies(); }
 void free_netdev(struct net_device *dev);
 int  register_netdev(struct net_device *dev);
 void unregister_netdev(struct net_device *dev);
 static inline void *netdev_priv(const struct net_device *dev) { return dev->priv; }
 #define SET_NETDEV_DEV(net, pdev) do { (void)(net); (void)(pdev); } while (0)
 static inline void eth_hw_addr_set(struct net_device *dev, const u8 *addr) { memcpy(dev->dev_addr, addr, ETH_ALEN); }
+static inline void dev_addr_set(struct net_device *dev, const u8 *addr) { memcpy(dev->dev_addr, addr, dev->addr_len ? dev->addr_len : ETH_ALEN); }
+static inline void dev_close(struct net_device *dev) {
+    if (dev && dev->running && dev->netdev_ops && dev->netdev_ops->ndo_stop) {
+        dev->running = false;
+        dev->flags &= ~IFF_UP;
+        dev->netdev_ops->ndo_stop(dev);
+    }
+}
 static inline bool is_zero_ether_addr(const u8 *addr) {
     return (addr[0] | addr[1] | addr[2] | addr[3] | addr[4] | addr[5]) == 0;
 }
@@ -2889,8 +4264,29 @@ static inline bool is_multicast_ether_addr(const u8 *addr) {
 static inline bool is_broadcast_ether_addr(const u8 *addr) {
     return (addr[0] & addr[1] & addr[2] & addr[3] & addr[4] & addr[5]) == 0xff;
 }
+static inline bool is_link_local_ether_addr(const u8 *addr) {
+    return addr[0] == 0x01 && addr[1] == 0x80 && addr[2] == 0xc2 && addr[3] == 0x00 && addr[4] == 0x00 && (addr[5] & 0xf0) == 0x00;
+}
+static inline u32 eth_get_headlen(const struct net_device *dev, const void *data, unsigned int len) {
+    (void)dev; (void)data; return len < ETH_HLEN ? len : ETH_HLEN;
+}
+static inline int eth_platform_get_mac_address(struct device *dev, u8 *mac_addr) { (void)dev; (void)mac_addr; return -ENODEV; }
+static inline int __dev_uc_sync(struct net_device *dev, int (*sync)(struct net_device *, const unsigned char *), int (*unsync)(struct net_device *, const unsigned char *)) {
+    (void)dev; (void)sync; (void)unsync; return 0;
+}
+static inline void __dev_uc_unsync(struct net_device *dev, int (*unsync)(struct net_device *, const unsigned char *)) {
+    (void)dev; (void)unsync;
+}
+static inline int ndo_dflt_fdb_add(struct ndmsg *ndm, struct nlattr *tb[], struct net_device *dev, const unsigned char *addr, u16 vid, u16 flags) {
+    (void)ndm; (void)tb; (void)dev; (void)addr; (void)vid; (void)flags; return -EOPNOTSUPP;
+}
+static inline void txq_trans_cond_update(struct netdev_queue *txq) { if (txq) txq->trans_start = dde_jiffies(); }
 static inline void eth_random_addr(u8 *addr) {
     addr[0] = 0x52; addr[1] = 0x54; addr[2] = 0x00; addr[3] = 0x12; addr[4] = 0x34; addr[5] = 0x56;
+}
+static inline void eth_hw_addr_random(struct net_device *dev) {
+    eth_random_addr(dev->dev_addr);
+    dev->addr_assign_type = NET_ADDR_RANDOM;
 }
 static inline void get_random_mask_addr(u8 *buf, const u8 *addr, const u8 *mask) {
     for (int i = 0; i < ETH_ALEN; i++) buf[i] = addr[i];
@@ -2899,15 +4295,80 @@ static inline void get_random_mask_addr(u8 *buf, const u8 *addr, const u8 *mask)
 static inline int eth_validate_addr(struct net_device *dev) {
     return is_valid_ether_addr(dev->dev_addr) ? 0 : -EADDRNOTAVAIL;
 }
+static inline int eth_prepare_mac_addr_change(struct net_device *dev, void *p) {
+    (void)dev;
+    struct sockaddr *addr = (struct sockaddr *)p;
+    return is_valid_ether_addr((const u8 *)addr->sa_data) ? 0 : -EADDRNOTAVAIL;
+}
+static inline void eth_commit_mac_addr_change(struct net_device *dev, void *p) {
+    struct sockaddr *addr = (struct sockaddr *)p;
+    eth_hw_addr_set(dev, (const u8 *)addr->sa_data);
+}
+static inline int eth_mac_addr(struct net_device *dev, void *p) {
+    struct sockaddr *addr = (struct sockaddr *)p;
+    if (!is_valid_ether_addr((const u8 *)addr->sa_data)) return -EADDRNOTAVAIL;
+    eth_hw_addr_set(dev, (const u8 *)addr->sa_data);
+    return 0;
+}
+u32 ether_crc(int length, unsigned char *data);
+static inline u32 eth_hw_addr_crc(struct netdev_hw_addr *ha) {
+    return ether_crc(ETH_ALEN, ha->addr);
+}
+static inline void netdev_lock(struct net_device *dev) { (void)dev; }
+static inline void netdev_unlock(struct net_device *dev) { (void)dev; }
+static inline netdev_features_t vlan_features_check(const struct sk_buff *skb, netdev_features_t features) {
+    (void)skb; return features;
+}
+static inline netdev_features_t passthru_features_check(struct sk_buff *skb, struct net_device *dev, netdev_features_t features) {
+    (void)skb; (void)dev; return features;
+}
 static inline void netif_carrier_on(struct net_device *dev)  { dev->carrier_on = true; }
 static inline void netif_carrier_off(struct net_device *dev) { dev->carrier_on = false; }
 static inline bool netif_carrier_ok(const struct net_device *dev) { return dev->carrier_on; }
-static inline void netif_start_queue(struct net_device *dev) { dev->queue_stopped = false; }
-static inline void netif_wake_queue(struct net_device *dev)  { dev->queue_stopped = false; }
-static inline void netif_stop_queue(struct net_device *dev)  { dev->queue_stopped = true; }
+static inline void netif_start_queue(struct net_device *dev) { dev->queue_stopped = false; dev->txq.stopped = false; }
+static inline void netif_wake_queue(struct net_device *dev)  { dev->queue_stopped = false; dev->txq.stopped = false; }
+static inline void netif_stop_queue(struct net_device *dev)  { dev->queue_stopped = true; dev->txq.stopped = true; }
 static inline bool netif_queue_stopped(const struct net_device *dev) { return dev->queue_stopped; }
-static inline struct net_device *netdev_get_tx_queue(struct net_device *dev, unsigned int idx) { (void)idx; return dev; }
-static inline bool netif_xmit_stopped(const struct net_device *q) { return q->queue_stopped; }
+static inline struct netdev_queue *netdev_get_tx_queue(struct net_device *dev, unsigned int idx) {
+    (void)idx; dev->txq.dev = dev; return &dev->txq;
+}
+static inline void netif_tx_start_queue(struct netdev_queue *q) { if (q) { q->stopped = false; if (q->dev) q->dev->queue_stopped = false; } }
+static inline void netif_tx_wake_queue(struct netdev_queue *q)  { if (q) { q->stopped = false; if (q->dev) q->dev->queue_stopped = false; } }
+static inline void netif_tx_stop_queue(struct netdev_queue *q)  { if (q) { q->stopped = true; if (q->dev) q->dev->queue_stopped = true; } }
+static inline bool netif_xmit_stopped(const struct netdev_queue *q) { return q ? q->stopped : false; }
+static inline bool netif_tx_queue_stopped(const struct netdev_queue *q) { return netif_xmit_stopped(q); }
+static inline void netif_start_subqueue(struct net_device *dev, u16 idx) { (void)idx; netif_start_queue(dev); }
+static inline void netif_wake_subqueue(struct net_device *dev, u16 idx)  { (void)idx; netif_wake_queue(dev); }
+static inline void netif_stop_subqueue(struct net_device *dev, u16 idx)  { (void)idx; netif_stop_queue(dev); }
+static inline bool __netif_subqueue_stopped(const struct net_device *dev, u16 idx) { (void)idx; return dev->queue_stopped; }
+static inline void __netif_tx_lock(struct netdev_queue *txq, int cpu) { (void)cpu; if (txq) spin_lock(&txq->_xmit_lock); }
+static inline void __netif_tx_unlock(struct netdev_queue *txq) { if (txq) spin_unlock(&txq->_xmit_lock); }
+static inline void __netif_tx_lock_bh(struct netdev_queue *txq) { if (txq) spin_lock(&txq->_xmit_lock); }
+static inline void __netif_tx_unlock_bh(struct netdev_queue *txq) { if (txq) spin_unlock(&txq->_xmit_lock); }
+static inline bool __netif_tx_trylock(struct netdev_queue *txq) { return txq ? (spin_trylock(&txq->_xmit_lock) != 0) : true; }
+static inline void __netif_tx_acquire(struct netdev_queue *txq) { (void)txq; }
+static inline void __netif_tx_release(struct netdev_queue *txq) { (void)txq; }
+static inline void netif_addr_lock_bh(struct net_device *dev) { (void)dev; }
+static inline void netif_addr_unlock_bh(struct net_device *dev) { (void)dev; }
+static inline void netdev_tx_sent_queue(struct netdev_queue *q, unsigned int bytes) { (void)q; (void)bytes; }
+static inline bool __netdev_tx_sent_queue(struct netdev_queue *q, unsigned int bytes, bool xmit_more) { (void)q; (void)bytes; return !xmit_more; }
+static inline void netdev_tx_completed_queue(struct netdev_queue *q, unsigned int pkts, unsigned int bytes) { (void)q; (void)pkts; (void)bytes; }
+static inline void netdev_tx_reset_queue(struct netdev_queue *q) { (void)q; }
+static inline void netif_tx_lock(struct net_device *dev) { (void)dev; }
+static inline void netif_tx_unlock(struct net_device *dev) { (void)dev; }
+static inline void netif_tx_lock_bh(struct net_device *dev) { (void)dev; }
+static inline void netif_tx_unlock_bh(struct net_device *dev) { (void)dev; }
+static inline void netif_addr_lock(struct net_device *dev) { (void)dev; }
+static inline void netif_addr_unlock(struct net_device *dev) { (void)dev; }
+static inline int  netif_threaded_enable(struct net_device *dev) { if (dev) dev->threaded = true; return 0; }
+static inline int  netif_set_real_num_tx_queues(struct net_device *dev, unsigned int txq) { dev->real_num_tx_queues = txq; return 0; }
+static inline int  netif_set_real_num_rx_queues(struct net_device *dev, unsigned int rxq) { dev->real_num_rx_queues = rxq; return 0; }
+static inline int  netif_set_real_num_queues(struct net_device *dev, unsigned int txq, unsigned int rxq) {
+    dev->real_num_tx_queues = txq; dev->real_num_rx_queues = rxq; return 0;
+}
+static inline void netdev_reset_tc(struct net_device *dev) { (void)dev; }
+static inline int  netdev_set_num_tc(struct net_device *dev, u8 num_tc) { (void)dev; (void)num_tc; return 0; }
+static inline int  netdev_set_tc_queue(struct net_device *dev, u8 tc, u16 count, u16 offset) { (void)dev; (void)tc; (void)count; (void)offset; return 0; }
 static inline bool netif_running(const struct net_device *dev) { return dev->running; }
 static inline bool netif_device_present(const struct net_device *dev) { return dev->present; }
 static inline void netif_device_detach(struct net_device *dev) { dev->present = false; }
@@ -2922,15 +4383,116 @@ static inline void netdev_completed_queue(struct net_device *dev, unsigned int p
 static inline void netdev_reset_queue(struct net_device *dev) { (void)dev; }
 static inline bool netdev_xmit_more(void) { return false; }
 
-/* MII / ethtool minimal definitions */
+/* MII / ethtool definitions */
 #define MII_BMCR      0x00
 #define MII_BMSR      0x01
 #define MII_PHYSID1   0x02
 #define MII_PHYSID2   0x03
 #define MII_ADVERTISE 0x04
 #define MII_LPA       0x05
+#define MII_EXPANSION 0x06
+#define EXPANSION_NWAY        0x0001
+#define EXPANSION_ENABLENPAGE 0x0004
 #define MII_CTRL1000  0x09
 #define MII_STAT1000  0x0a
+#define MII_ESTATUS   0x0f
+#define MII_SREVISION 0x16
+#define MII_RESV1     0x17
+#define ESTATUS_1000_TFULL    0x2000
+#define ESTATUS_1000_THALF    0x1000
+#define MII_NCONFIG   0x1c
+#define BMCR_RESV     0x003f
+#define BMCR_SPEED1000 0x0040
+#define BMCR_CTST     0x0080
+#define BMCR_FULLDPLX 0x0100
+#define BMCR_ANRESTART 0x0200
+#define BMCR_ISOLATE  0x0400
+#define BMCR_PDOWN    0x0800
+#define BMCR_ANENABLE 0x1000
+#define BMCR_SPEED100 0x2000
+#define BMCR_LOOPBACK 0x4000
+#define BMCR_RESET    0x8000
+#define BMSR_ERCAP    0x0001
+#define BMSR_JCD      0x0002
+#define BMSR_LSTATUS  0x0004
+#define BMSR_ANEGCAPABLE 0x0008
+#define BMSR_RFAULT   0x0010
+#define BMSR_ANEGCOMPLETE 0x0020
+#define BMSR_RESV     0x00c0
+#define BMSR_ESTATEN  0x0100
+#define BMSR_100HALF2 0x0200
+#define BMSR_100FULL2 0x0400
+#define BMSR_10HALF   0x0800
+#define BMSR_10FULL   0x1000
+#define BMSR_100HALF  0x2000
+#define BMSR_100FULL  0x4000
+#define BMSR_100BASE4 0x8000
+#define ADVERTISE_SLCT     0x001f
+#define ADVERTISE_CSMA     0x0001
+#define ADVERTISE_10HALF   0x0020
+#define ADVERTISE_10FULL   0x0040
+#define ADVERTISE_100HALF  0x0080
+#define ADVERTISE_100FULL  0x0100
+#define ADVERTISE_100BASE4 0x0200
+#define ADVERTISE_PAUSE_CAP 0x0400
+#define ADVERTISE_PAUSE_ASYM 0x0800
+#define ADVERTISE_ALL      (ADVERTISE_10HALF | ADVERTISE_10FULL | ADVERTISE_100HALF | ADVERTISE_100FULL)
+#define LPA_10HALF    0x0020
+#define LPA_10FULL    0x0040
+#define LPA_100HALF   0x0080
+#define LPA_100FULL   0x0100
+#define LPA_100BASE4  0x0200
+#define LPA_PAUSE_CAP 0x0400
+#define LPA_PAUSE_ASYM 0x0800
+#define LPA_LPACK     0x4000
+#define ADVERTISE_1000FULL    0x0200
+#define ADVERTISE_1000HALF    0x0100
+#define ADVERTISE_1000XPAUSE  0x0080
+#define ADVERTISE_1000XPSE_ASYM 0x0100
+#define CTL1000_AS_MASTER     0x0800
+#define CTL1000_ENABLE_MASTER 0x1000
+#define LPA_1000FULL          0x0800
+#define LPA_1000HALF          0x0400
+#define LPA_1000XPAUSE        0x0080
+#define LPA_1000XPAUSE_ASYM   0x0100
+#define LPA_1000LOCALRXOK     0x2000
+#define LPA_1000REMRXOK       0x1000
+#define MDIO_DEVAD_NONE       (-1)
+#define MDIO_DEVS1            5
+#define MDIO_DEVS2            6
+#define MDIO_SUPPORTS_C22     1
+#define MDIO_SUPPORTS_C45     2
+#define MDIO_EMULATE_C22      4
+struct mdio_if_info {
+    int prtad;
+    int mmds;
+    unsigned int mode_support;
+    struct net_device *dev;
+    int (*mdio_read)(struct net_device *dev, int prtad, int devad, u16 addr);
+    int (*mdio_write)(struct net_device *dev, int prtad, int devad, u16 addr, u16 val);
+};
+static inline int mdio_mii_ioctl(const struct mdio_if_info *mdio, struct mii_ioctl_data *mii_data, int cmd) {
+    (void)mdio; (void)mii_data; (void)cmd; return -EOPNOTSUPP;
+}
+static inline u32 ethtool_adv_to_mii_adv_t(u32 ethadv) {
+    u32 r = 0;
+    if (ethadv & BIT(0)) r |= ADVERTISE_10HALF;
+    if (ethadv & BIT(1)) r |= ADVERTISE_10FULL;
+    if (ethadv & BIT(2)) r |= ADVERTISE_100HALF;
+    if (ethadv & BIT(3)) r |= ADVERTISE_100FULL;
+    return r;
+}
+static inline u32 ethtool_adv_to_mii_ctrl1000_t(u32 ethadv) {
+    u32 r = 0;
+    if (ethadv & BIT(4)) r |= ADVERTISE_1000HALF;
+    if (ethadv & BIT(5)) r |= ADVERTISE_1000FULL;
+    return r;
+}
+#define MDIO_EEE_100TX     0x0002
+#define MDIO_EEE_1000T     0x0004
+#define MDIO_EEE_2_5GT     0x0001
+#define MDIO_EEE_5GT       0x0002
+#define MDIO_EEE_10GT      0x0008
 #define SIOCGMIIPHY   0x8947
 #define SIOCGMIIREG   0x8948
 #define SIOCSMIIREG   0x8949
@@ -2938,6 +4500,9 @@ static inline bool netdev_xmit_more(void) { return false; }
 #define SPEED_10      10
 #define SPEED_100     100
 #define SPEED_1000    1000
+#define SPEED_2500    2500
+#define SPEED_5000    5000
+#define SPEED_10000   10000
 #define SPEED_UNKNOWN -1
 #define DUPLEX_HALF   0x00
 #define DUPLEX_FULL   0x01
@@ -2945,17 +4510,304 @@ static inline bool netdev_xmit_more(void) { return false; }
 #define AUTONEG_DISABLE 0x00
 #define AUTONEG_ENABLE  0x01
 #define PORT_TP       0x00
+#define PORT_AUI      0x01
+#define PORT_MII      0x02
 #define PORT_FIBRE    0x03
+#define PORT_BNC      0x04
+#define PORT_DA       0x05
+#define PORT_NONE     0xef
+#define PORT_OTHER    0xff
+#define XCVR_INTERNAL 0x00
+#define XCVR_EXTERNAL 0x01
 #define WAKE_PHY      (1 << 0)
 #define WAKE_UCAST    (1 << 1)
 #define WAKE_MCAST    (1 << 2)
 #define WAKE_BCAST    (1 << 3)
 #define WAKE_ARP      (1 << 4)
 #define WAKE_MAGIC    (1 << 5)
+#define WAKE_MAGICSECURE (1 << 6)
 #define ETH_GSTRING_LEN 32
 #define ETH_SS_STATS    1
 #define ETHTOOL_FWVERS_LEN 32
+#define ETH_SS_TEST   0
+#define ETH_SS_STATS  1
+#define ETH_SS_PRIV_FLAGS 2
+#define ETH_TEST_FL_OFFLINE (1 << 0)
+#define ETH_TEST_FL_FAILED  (1 << 1)
+#define ETH_TEST_FL_EXTERNAL_LB (1 << 2)
+#define ETH_TEST_FL_EXTERNAL_LB_DONE (1 << 3)
+#define ETH_RESET_ALL 0xffffffffu
+#define ETHTOOL_BUSINFO_LEN 32
+#define SOPASS_MAX    6
 
+enum ethtool_link_mode_bit_indices {
+    ETHTOOL_LINK_MODE_10baseT_Half_BIT = 0,
+    ETHTOOL_LINK_MODE_10baseT_Full_BIT = 1,
+    ETHTOOL_LINK_MODE_100baseT_Half_BIT = 2,
+    ETHTOOL_LINK_MODE_100baseT_Full_BIT = 3,
+    ETHTOOL_LINK_MODE_1000baseT_Half_BIT = 4,
+    ETHTOOL_LINK_MODE_1000baseT_Full_BIT = 5,
+    ETHTOOL_LINK_MODE_Autoneg_BIT = 6,
+    ETHTOOL_LINK_MODE_TP_BIT = 7,
+    ETHTOOL_LINK_MODE_AUI_BIT = 8,
+    ETHTOOL_LINK_MODE_MII_BIT = 9,
+    ETHTOOL_LINK_MODE_FIBRE_BIT = 10,
+    ETHTOOL_LINK_MODE_BNC_BIT = 11,
+    ETHTOOL_LINK_MODE_10000baseT_Full_BIT = 12,
+    ETHTOOL_LINK_MODE_Pause_BIT = 13,
+    ETHTOOL_LINK_MODE_Asym_Pause_BIT = 14,
+    ETHTOOL_LINK_MODE_2500baseX_Full_BIT = 15,
+    ETHTOOL_LINK_MODE_2500baseT_Full_BIT = 47,
+    ETHTOOL_LINK_MODE_5000baseT_Full_BIT = 48,
+    __ETHTOOL_LINK_MODE_MASK_NBITS = 128,
+};
+#define __ETHTOOL_DECLARE_LINK_MODE_MASK(name) DECLARE_BITMAP(name, __ETHTOOL_LINK_MODE_MASK_NBITS)
+#define SUPPORTED_10baseT_Half   BIT(0)
+#define SUPPORTED_10baseT_Full   BIT(1)
+#define SUPPORTED_100baseT_Half  BIT(2)
+#define SUPPORTED_100baseT_Full  BIT(3)
+#define SUPPORTED_1000baseT_Half BIT(4)
+#define SUPPORTED_1000baseT_Full BIT(5)
+#define SUPPORTED_Autoneg        BIT(6)
+#define SUPPORTED_TP             BIT(7)
+#define SUPPORTED_AUI            BIT(8)
+#define SUPPORTED_MII            BIT(9)
+#define SUPPORTED_FIBRE          BIT(10)
+#define SUPPORTED_BNC            BIT(11)
+#define SUPPORTED_Pause          BIT(13)
+#define SUPPORTED_Asym_Pause     BIT(14)
+#define ADVERTISED_10baseT_Half  SUPPORTED_10baseT_Half
+#define ADVERTISED_10baseT_Full  SUPPORTED_10baseT_Full
+#define ADVERTISED_100baseT_Half SUPPORTED_100baseT_Half
+#define ADVERTISED_100baseT_Full  SUPPORTED_100baseT_Full
+#define ADVERTISED_1000baseT_Half SUPPORTED_1000baseT_Half
+#define ADVERTISED_1000baseT_Full SUPPORTED_1000baseT_Full
+#define ADVERTISED_Autoneg       SUPPORTED_Autoneg
+#define ADVERTISED_TP            SUPPORTED_TP
+#define ADVERTISED_AUI           SUPPORTED_AUI
+#define ADVERTISED_MII           SUPPORTED_MII
+#define ADVERTISED_FIBRE         SUPPORTED_FIBRE
+#define ADVERTISED_Pause         SUPPORTED_Pause
+#define ADVERTISED_Asym_Pause    SUPPORTED_Asym_Pause
+
+static inline void ethtool_convert_legacy_u32_to_link_mode(unsigned long *dst, u32 legacy_u32) {
+    bitmap_zero(dst, __ETHTOOL_LINK_MODE_MASK_NBITS);
+    dst[0] = legacy_u32;
+}
+static inline bool ethtool_convert_link_mode_to_legacy_u32(u32 *legacy_u32, const unsigned long *src) {
+    *legacy_u32 = (u32)src[0];
+    return true;
+}
+
+struct ethtool_link_settings {
+    u32 cmd;
+    u32 speed;
+    u8  duplex;
+    u8  port;
+    u8  phy_address;
+    u8  autoneg;
+    u8  mdio_support;
+    u8  eth_tp_mdix;
+    u8  eth_tp_mdix_ctrl;
+    s8  link_mode_masks_nwords;
+    u8  transceiver;
+};
+
+struct ethtool_link_ksettings {
+    struct ethtool_link_settings base;
+    struct {
+        __ETHTOOL_DECLARE_LINK_MODE_MASK(supported);
+        __ETHTOOL_DECLARE_LINK_MODE_MASK(advertising);
+        __ETHTOOL_DECLARE_LINK_MODE_MASK(lp_advertising);
+    } link_modes;
+};
+
+#define ethtool_link_ksettings_zero_link_mode(ptr, name) \
+    bitmap_zero((ptr)->link_modes.name, __ETHTOOL_LINK_MODE_MASK_NBITS)
+#define ethtool_link_ksettings_add_link_mode(ptr, name, mode) \
+    __set_bit(ETHTOOL_LINK_MODE_##mode##_BIT, (ptr)->link_modes.name)
+#define ethtool_link_ksettings_del_link_mode(ptr, name, mode) \
+    __clear_bit(ETHTOOL_LINK_MODE_##mode##_BIT, (ptr)->link_modes.name)
+#define ethtool_link_ksettings_test_link_mode(ptr, name, mode) \
+    test_bit(ETHTOOL_LINK_MODE_##mode##_BIT, (ptr)->link_modes.name)
+
+struct ethtool_drvinfo {
+    u32 cmd;
+    char driver[32];
+    char version[32];
+    char fw_version[ETHTOOL_FWVERS_LEN];
+    char bus_info[ETHTOOL_BUSINFO_LEN];
+    u32 n_priv_flags;
+    u32 n_stats;
+    u32 testinfo_len;
+    u32 eedump_len;
+    u32 regdump_len;
+};
+struct ethtool_wolinfo {
+    u32 cmd;
+    u32 supported;
+    u32 wolopts;
+    u8  sopass[SOPASS_MAX];
+};
+struct ethtool_regs {
+    u32 cmd;
+    u32 version;
+    u32 len;
+    u8  data[];
+};
+struct ethtool_test {
+    u32 cmd;
+    u32 flags;
+    u32 reserved;
+    u32 len;
+    u64 data[];
+};
+struct ethtool_ringparam {
+    u32 cmd;
+    u32 rx_max_pending;
+    u32 rx_mini_max_pending;
+    u32 rx_jumbo_max_pending;
+    u32 tx_max_pending;
+    u32 rx_pending;
+    u32 rx_mini_pending;
+    u32 rx_jumbo_pending;
+    u32 tx_pending;
+};
+struct kernel_ethtool_ringparam {
+    u32 rx_buf_len;
+    u8  tcp_data_split;
+    u32 cqe_size;
+    u8  tx_push;
+};
+struct ethtool_coalesce {
+    u32 cmd;
+    u32 rx_coalesce_usecs;
+    u32 rx_max_coalesced_frames;
+    u32 rx_coalesce_usecs_irq;
+    u32 rx_max_coalesced_frames_irq;
+    u32 tx_coalesce_usecs;
+    u32 tx_max_coalesced_frames;
+    u32 tx_coalesce_usecs_irq;
+    u32 tx_max_coalesced_frames_irq;
+    u32 use_adaptive_rx_coalesce;
+    u32 use_adaptive_tx_coalesce;
+};
+struct kernel_ethtool_coalesce { int dummy; };
+#define ETHTOOL_COALESCE_RX_USECS BIT(0)
+#define ETHTOOL_COALESCE_RX_MAX_FRAMES BIT(1)
+#define ETHTOOL_COALESCE_RX_USECS_IRQ BIT(2)
+#define ETHTOOL_COALESCE_RX_MAX_FRAMES_IRQ BIT(3)
+#define ETHTOOL_COALESCE_USE_ADAPTIVE_RX   BIT(8)
+#define ETHTOOL_COALESCE_USE_ADAPTIVE_TX   BIT(9)
+#define ETH_RSS_HASH_TOP       1
+#define ETH_RSS_HASH_NO_CHANGE 0
+#define TCP_V4_FLOW 0x01
+#define UDP_V4_FLOW 0x02
+#define TCP_V6_FLOW 0x05
+#define UDP_V6_FLOW 0x06
+#define IPV4_FLOW   0x10
+#define IPV6_FLOW   0x11
+#define RXH_L4_B_0_1 (1 << 6)
+#define RXH_L4_B_2_3 (1 << 7)
+#define RXH_IP_SRC   (1 << 4)
+#define RXH_IP_DST   (1 << 5)
+#define RXH_DISCARD  (1 << 31)
+struct ethtool_rxfh_param {
+    u8 hfunc;
+    u32 indir_size;
+    u32 *indir;
+    u32 key_size;
+    u8 *key;
+    u32 rxfh_context;
+    u8 input_xfrm;
+};
+struct ethtool_rxfh_fields {
+    u32 flow_type;
+    u32 data;
+};
+static inline u32 ethtool_rxfh_indir_default(u32 index, u32 n_rx_rings) { return n_rx_rings ? (index % n_rx_rings) : 0; }
+static inline int ethtool_validate_speed(u32 speed) { return speed <= 400000; }
+static inline int ethtool_validate_duplex(u8 duplex) { return duplex == DUPLEX_HALF || duplex == DUPLEX_FULL || duplex == DUPLEX_UNKNOWN; }
+static inline int ethtool_virtdev_set_link_ksettings(struct net_device *dev, const struct ethtool_link_ksettings *cmd, u32 *dev_speed, u8 *dev_duplex) {
+    (void)dev;
+    if (dev_speed) *dev_speed = cmd->base.speed;
+    if (dev_duplex) *dev_duplex = cmd->base.duplex;
+    return 0;
+}
+static inline void ethtool_sprintf(u8 **data, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf((char *)(*data), ETH_GSTRING_LEN, fmt, ap);
+    va_end(ap);
+    *data += ETH_GSTRING_LEN;
+}
+#define ETHTOOL_COALESCE_TX_USECS BIT(4)
+#define ETHTOOL_COALESCE_TX_MAX_FRAMES BIT(5)
+#define ETHTOOL_COALESCE_USECS (ETHTOOL_COALESCE_RX_USECS | ETHTOOL_COALESCE_TX_USECS)
+#define ETHTOOL_COALESCE_MAX_FRAMES (ETHTOOL_COALESCE_RX_MAX_FRAMES | ETHTOOL_COALESCE_TX_MAX_FRAMES)
+struct ethtool_keee {
+    __ETHTOOL_DECLARE_LINK_MODE_MASK(supported);
+    __ETHTOOL_DECLARE_LINK_MODE_MASK(advertised);
+    __ETHTOOL_DECLARE_LINK_MODE_MASK(lp_advertised);
+    u32 tx_lpi_timer;
+    bool tx_lpi_enabled;
+    bool eee_active;
+    bool eee_enabled;
+};
+struct ethtool_pause_stats {
+    u64 tx_pause_frames;
+    u64 rx_pause_frames;
+};
+struct ethtool_eth_mac_stats {
+    u64 FramesTransmittedOK;
+    u64 SingleCollisionFrames;
+    u64 MultipleCollisionFrames;
+    u64 FramesReceivedOK;
+    u64 FrameCheckSequenceErrors;
+    u64 AlignmentErrors;
+    u64 OctetsTransmittedOK;
+    u64 FramesWithDeferredXmissions;
+    u64 LateCollisions;
+    u64 FramesAbortedDueToXSColls;
+    u64 FramesLostDueToIntMACXmitError;
+    u64 CarrierSenseErrors;
+    u64 OctetsReceivedOK;
+    u64 FramesLostDueToIntMACRcvError;
+    u64 MulticastFramesXmittedOK;
+    u64 BroadcastFramesXmittedOK;
+    u64 FramesWithExcessiveDeferral;
+    u64 MulticastFramesReceivedOK;
+    u64 BroadcastFramesReceivedOK;
+    u64 InRangeLengthErrors;
+    u64 OutOfRangeLengthField;
+    u64 FrameTooLongErrors;
+};
+struct ethtool_eth_ctrl_stats {
+    u64 MACControlFramesTransmitted;
+    u64 MACControlFramesReceived;
+    u64 UnsupportedOpcodesReceived;
+};
+struct kernel_ethtool_ts_info {
+    u32 cmd;
+    u32 so_timestamping;
+    int phc_index;
+    u32 tx_types;
+    u32 rx_filters;
+};
+static inline int ethtool_op_get_ts_info(struct net_device *dev, struct kernel_ethtool_ts_info *info) {
+    (void)dev; if (info) memset(info, 0, sizeof(*info)); return 0;
+}
+struct ethtool_pauseparam {
+    u32 cmd;
+    u32 autoneg;
+    u32 rx_pause;
+    u32 tx_pause;
+};
+struct ethtool_channels {
+    u32 cmd;
+    u32 max_rx, max_tx, max_other, max_combined;
+    u32 rx_count, tx_count, other_count, combined_count;
+};
 struct ethtool_stats { u32 cmd; u32 n_stats; };
 struct ethtool_eeprom {
     u32 cmd;
@@ -2963,13 +4815,118 @@ struct ethtool_eeprom {
     u32 offset;
     u32 len;
 };
-
+struct netlink_ext_ack { const char *_msg; };
+enum ethtool_phys_id_state {
+    ETHTOOL_ID_INACTIVE,
+    ETHTOOL_ID_ACTIVE,
+    ETHTOOL_ID_ON,
+    ETHTOOL_ID_OFF,
+};
 struct ethtool_ops {
-    u32 (*get_link)(struct net_device *dev);
-    int (*get_eeprom_len)(struct net_device *dev);
-    int (*get_eeprom)(struct net_device *dev, struct ethtool_eeprom *eeprom, u8 *bytes);
+    u32 supported_coalesce_params;
+    u32 supported_ring_params;
+    void (*get_drvinfo)(struct net_device *dev, struct ethtool_drvinfo *info);
+    int  (*get_regs_len)(struct net_device *dev);
+    void (*get_regs)(struct net_device *dev, struct ethtool_regs *regs, void *p);
+    void (*get_wol)(struct net_device *dev, struct ethtool_wolinfo *wol);
+    int  (*set_wol)(struct net_device *dev, struct ethtool_wolinfo *wol);
+    u32  (*get_msglevel)(struct net_device *dev);
+    void (*set_msglevel)(struct net_device *dev, u32 value);
+    int  (*nway_reset)(struct net_device *dev);
+    u32  (*get_link)(struct net_device *dev);
+    int  (*get_eeprom_len)(struct net_device *dev);
+    int  (*get_eeprom)(struct net_device *dev, struct ethtool_eeprom *eeprom, u8 *bytes);
+    int  (*set_eeprom)(struct net_device *dev, struct ethtool_eeprom *eeprom, u8 *bytes);
+    int  (*get_coalesce)(struct net_device *dev, struct ethtool_coalesce *ec, struct kernel_ethtool_coalesce *kec, struct netlink_ext_ack *extack);
+    int  (*set_coalesce)(struct net_device *dev, struct ethtool_coalesce *ec, struct kernel_ethtool_coalesce *kec, struct netlink_ext_ack *extack);
+    int  (*get_per_queue_coalesce)(struct net_device *dev, u32 queue, struct ethtool_coalesce *ec);
+    int  (*set_per_queue_coalesce)(struct net_device *dev, u32 queue, struct ethtool_coalesce *ec);
+    u32  (*get_rx_ring_count)(struct net_device *dev);
+    u32  (*get_rxfh_key_size)(struct net_device *dev);
+    u32  (*get_rxfh_indir_size)(struct net_device *dev);
+    int  (*get_rxfh)(struct net_device *dev, struct ethtool_rxfh_param *rxfh);
+    int  (*set_rxfh)(struct net_device *dev, struct ethtool_rxfh_param *rxfh, struct netlink_ext_ack *extack);
+    int  (*get_rxfh_fields)(struct net_device *dev, struct ethtool_rxfh_fields *info);
+    int  (*set_rxfh_fields)(struct net_device *dev, const struct ethtool_rxfh_fields *info, struct netlink_ext_ack *extack);
+    void (*get_ringparam)(struct net_device *dev, struct ethtool_ringparam *ring, struct kernel_ethtool_ringparam *kring, struct netlink_ext_ack *extack);
+    int  (*set_ringparam)(struct net_device *dev, struct ethtool_ringparam *ring, struct kernel_ethtool_ringparam *kring, struct netlink_ext_ack *extack);
+    void (*get_pauseparam)(struct net_device *dev, struct ethtool_pauseparam *pause);
+    int  (*set_pauseparam)(struct net_device *dev, struct ethtool_pauseparam *pause);
+    void (*self_test)(struct net_device *dev, struct ethtool_test *test, u64 *data);
+    void (*get_strings)(struct net_device *dev, u32 stringset, u8 *data);
+    int  (*set_phys_id)(struct net_device *dev, enum ethtool_phys_id_state state);
+    void (*get_ethtool_stats)(struct net_device *dev, struct ethtool_stats *stats, u64 *data);
+    int  (*get_sset_count)(struct net_device *dev, int sset);
+    void (*get_channels)(struct net_device *dev, struct ethtool_channels *ch);
+    int  (*set_channels)(struct net_device *dev, struct ethtool_channels *ch);
+    int  (*get_link_ksettings)(struct net_device *dev, struct ethtool_link_ksettings *cmd);
+    int  (*set_link_ksettings)(struct net_device *dev, const struct ethtool_link_ksettings *cmd);
+    int  (*get_eee)(struct net_device *dev, struct ethtool_keee *eee);
+    int  (*set_eee)(struct net_device *dev, struct ethtool_keee *eee);
+    int  (*get_ts_info)(struct net_device *dev, struct kernel_ethtool_ts_info *info);
+    void (*get_pause_stats)(struct net_device *dev, struct ethtool_pause_stats *pause_stats);
+    void (*get_eth_mac_stats)(struct net_device *dev, struct ethtool_eth_mac_stats *mac_stats);
+    void (*get_eth_ctrl_stats)(struct net_device *dev, struct ethtool_eth_ctrl_stats *ctrl_stats);
+    int  (*reset)(struct net_device *dev, u32 *flags);
 };
 static inline u32 ethtool_op_get_link(struct net_device *dev) { return netif_carrier_ok(dev) ? 1 : 0; }
+static inline void ethtool_puts(u8 **data, const char *str) {
+    strscpy_pad((char *)(*data), str, ETH_GSTRING_LEN);
+    *data += ETH_GSTRING_LEN;
+}
+
+/* MII helper library */
+struct mii_if_info {
+    int phy_id;
+    int advertising;
+    int phy_id_mask;
+    int reg_num_mask;
+    unsigned int full_duplex : 1;
+    unsigned int force_media : 1;
+    unsigned int supports_gmii : 1;
+    struct net_device *dev;
+    int (*mdio_read)(struct net_device *dev, int phy_id, int location);
+    void (*mdio_write)(struct net_device *dev, int phy_id, int location, int val);
+};
+
+int mii_link_ok(struct mii_if_info *mii);
+int mii_nway_restart(struct mii_if_info *mii);
+void mii_check_link(struct mii_if_info *mii);
+unsigned int mii_check_media(struct mii_if_info *mii, unsigned int ok_to_print, unsigned int init_media);
+int generic_mii_ioctl(struct mii_if_info *mii_if, struct mii_ioctl_data *mii_data, int cmd, unsigned int *duplex_changed);
+void mii_ethtool_get_link_ksettings(struct mii_if_info *mii, struct ethtool_link_ksettings *cmd);
+int  mii_ethtool_set_link_ksettings(struct mii_if_info *mii, const struct ethtool_link_ksettings *cmd);
+#define ETHTOOL_GSET  0x00000001
+struct ethtool_cmd {
+    u32 cmd;
+    u32 supported;
+    u32 advertising;
+    u16 speed;
+    u8  duplex;
+    u8  port;
+    u8  phy_address;
+    u8  transceiver;
+    u8  autoneg;
+    u16 speed_hi;
+};
+static inline void ethtool_cmd_speed_set(struct ethtool_cmd *ep, u32 speed) {
+    ep->speed = (u16)speed;
+    ep->speed_hi = (u16)(speed >> 16);
+}
+static inline u32 ethtool_cmd_speed(const struct ethtool_cmd *ep) {
+    return ((u32)ep->speed_hi << 16) | ep->speed;
+}
+static inline int mii_ethtool_gset(struct mii_if_info *mii, struct ethtool_cmd *ecmd) {
+    if (!ecmd) return -EINVAL;
+    ethtool_cmd_speed_set(ecmd, SPEED_100);
+    ecmd->duplex = (mii && mii->full_duplex) ? DUPLEX_FULL : DUPLEX_HALF;
+    ecmd->port = PORT_MII;
+    ecmd->autoneg = AUTONEG_ENABLE;
+    return 0;
+}
+static inline int mii_ethtool_sset(struct mii_if_info *mii, struct ethtool_cmd *ecmd) {
+    (void)mii; (void)ecmd; return 0;
+}
 
 typedef unsigned long kernel_ulong_t;
 
@@ -3051,6 +5008,7 @@ static inline int wait_for_completion_interruptible(struct completion *x) {
 }
 static inline long wait_for_completion_interruptible_timeout(struct completion *x, unsigned long timeout) {
     return (long)wait_for_completion_timeout(x, timeout);
+    (void)wait_for_completion_timeout(x, 5 * HZ);
 }
 
 /* sk_buff queue */
@@ -3185,6 +5143,7 @@ static inline void devm_free_irq(struct device *dev, unsigned int irq, void *dev
 #define PCI_IRQ_INTX      PCI_IRQ_LEGACY
 #define PCI_IRQ_MSI       (1 << 1)
 #define PCI_IRQ_MSIX      (1 << 2)
+#define PCI_IRQ_AFFINITY  (1 << 3)
 #define PCI_IRQ_ALL_TYPES (PCI_IRQ_LEGACY | PCI_IRQ_MSI | PCI_IRQ_MSIX)
 static inline int  pcim_enable_device(struct pci_dev *pdev) { return pci_enable_device(pdev); }
 static inline int  pcim_iomap_regions(struct pci_dev *pdev, int mask, const char *name) {
@@ -3192,7 +5151,8 @@ static inline int  pcim_iomap_regions(struct pci_dev *pdev, int mask, const char
 }
 void __iomem * const *pcim_iomap_table(struct pci_dev *pdev);
 static inline int  pci_alloc_irq_vectors(struct pci_dev *dev, unsigned int min_v, unsigned int max_v, unsigned int flags) {
-    (void)dev; (void)min_v; (void)max_v; (void)flags; return 1;
+    (void)dev; (void)min_v; (void)max_v;
+    return (flags & PCI_IRQ_LEGACY) ? 1 : -ENOSPC;
 }
 static inline void pci_free_irq_vectors(struct pci_dev *dev) { (void)dev; }
 static inline int  pci_irq_vector(struct pci_dev *dev, unsigned int nr) { (void)nr; return (int)dev->irq; }
@@ -3212,5 +5172,7 @@ static inline int  pci_irq_vector(struct pci_dev *dev, unsigned int nr) { (void)
 /* CRC32 / misc */
 u32 ether_crc_le(int length, unsigned char *data);
 u32 crc32_le(u32 crc, unsigned char const *p, size_t len);
+u32 ether_crc(int length, unsigned char *data);
+u32 crc32_be(u32 crc, unsigned char const *p, size_t len);
 
 #endif /* UEFI_DRIVERS_LINUX_COMPAT_H */

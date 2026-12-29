@@ -1,0 +1,6 @@
+#ifndef UEFI_DRIVERS_LINUX_SCATTERLIST_H
+#define UEFI_DRIVERS_LINUX_SCATTERLIST_H
+
+#include "dde_linux_compat.h"
+
+#endif /* UEFI_DRIVERS_LINUX_SCATTERLIST_H */
