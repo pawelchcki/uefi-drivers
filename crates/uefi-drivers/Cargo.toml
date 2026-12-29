@@ -16,5 +16,5 @@ default = ["smoltcp"]
 smoltcp = ["dep:smoltcp"]
 
 [dependencies]
-uefi = { version = "0.41", default-features = false, features = ["alloc"] }
+uefi = { version = "0.42", default-features = false, features = ["alloc"] }
 smoltcp = { version = "0.13", optional = true, default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-raw"] }
