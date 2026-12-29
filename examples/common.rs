@@ -94,11 +94,12 @@ pub fn verify_load_only(udrv: &[u8], require_wifi: bool) -> Result<(u32, bool, i
     Ok((drivers, is_wifi, rc))
 }
 
-pub fn run_and_shutdown(fail_tag: &str, run: impl FnOnce() -> Result<(), &'static str>) -> ! {
+pub fn run_and_shutdown(fail_tag: &str, run: impl FnOnce() -> Result<(), &'static str>) -> Status {
     let _ = uefi::helpers::init();
     if let Err(msg) = run() {
         log_line(&format!("{fail_tag} reason={msg}"));
     }
     boot::stall(Duration::from_millis(100));
     runtime::reset(ResetType::SHUTDOWN, Status::SUCCESS, None);
+    Status::SUCCESS
 }
