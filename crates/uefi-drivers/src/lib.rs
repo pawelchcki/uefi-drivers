@@ -176,8 +176,10 @@ unsafe extern "C" {
         fw_fn: Option<RawFwFn>,
         fw_ctx: *mut c_void,
     ) -> *mut UdrvNet;
+    fn udrv_net_open_snp(bs: *mut c_void, image_handle: *mut c_void, index: usize) -> *mut UdrvNet;
     fn udrv_net_mac(net: *const UdrvNet, out_mac: *mut u8);
     fn udrv_net_is_wifi(net: *const UdrvNet) -> c_int;
+    fn udrv_net_is_native_snp(net: *const UdrvNet) -> c_int;
     fn udrv_net_link_up(net: *mut UdrvNet) -> c_int;
     fn udrv_net_poll(net: *mut UdrvNet) -> i32;
     fn udrv_net_send_raw(net: *mut UdrvNet, frame: *const u8, len: usize) -> c_int;
@@ -413,6 +415,20 @@ impl DdeNetDevice {
         Ok(Self { raw, _cb: cb })
     }
 
+    /// Open a firmware-provided native UEFI `EFI_SIMPLE_NETWORK_PROTOCOL` adapter
+    /// (e.g. OVMF `VirtioNetDxe` or a built-in vendor PXE/UNDI driver) via `host-c/`.
+    pub fn open_native_snp(index: usize) -> Result<Self, &'static str> {
+        let cb = Box::new(CallbackBox {
+            logger: None,
+            fw_loader: None,
+        });
+        let raw = unsafe { udrv_net_open_snp(boot_services_ptr(), image_handle_ptr(), index) };
+        if raw.is_null() {
+            return Err("udrv_net_open_snp failed");
+        }
+        Ok(Self { raw, _cb: cb })
+    }
+
     pub fn mac(&self) -> [u8; 6] {
         let mut mac = [0u8; 6];
         unsafe { udrv_net_mac(self.raw, mac.as_mut_ptr()) };
@@ -421,6 +437,10 @@ impl DdeNetDevice {
 
     pub fn is_wifi(&self) -> bool {
         unsafe { udrv_net_is_wifi(self.raw) != 0 }
+    }
+
+    pub fn is_native_snp(&self) -> bool {
+        unsafe { udrv_net_is_native_snp(self.raw) != 0 }
     }
 
     pub fn link_up(&self) -> bool {

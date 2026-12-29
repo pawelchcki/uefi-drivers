@@ -7,17 +7,16 @@ Run unmodified upstream Linux PCI Ethernet and Wi-Fi drivers inside UEFI — fro
                \                 |                 /
                 v                v                v
         Pure Libc-less C UEFI Host (host-c/) — Single Source of Truth
-                 |  abi/uefi_drivers_abi.h (SysV AMD64 ABI)
-                 v
-        Freestanding .udrv Module (sdk/, 100% pure R_X86_64_RELATIVE)
-                 |  Unmodified upstream Linux 6.18.x C driver sources
+          |-- Native UEFI EFI_SIMPLE_NETWORK_PROTOCOL (zero .udrv needed)
+          +-- abi/uefi_drivers_abi.h (SysV AMD64 ABI) -> Linux .udrv modules
 ```
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for LP64↔LLP64 bridging, cooperative fibers, and `mac80211`/WPA2-PSK internals.
 
-## Drivers (36 Unmodified Linux 6.18.39 Modules, 100% `R_X86_64_RELATIVE`)
+## Drivers (Native UEFI SNP + 36 Unmodified Linux 6.18.39 Modules)
 
-- **Live QEMU-verified (9)** — tested end-to-end with **both** C (`lwIP 2.2.1`) and Rust (`smoltcp`) doing DHCPv4, DNS, 3/3 ICMP ping, and SHA-256 HTTP (`snp_handles=0`):
+- **Native UEFI SNP (`EFI_SIMPLE_NETWORK_PROTOCOL`)** — built into `host-c/` & `uefi-drivers` (`udrv_net_open_snp` / `DdeNetDevice::open_native_snp`); examples auto-fallback to firmware SNP (e.g. OVMF `VirtioNetDxe`, vendor PXE/UNDI) when no `.udrv` is present.
+- **Live QEMU-verified `.udrv` (9)** — tested end-to-end with **both** C (`lwIP 2.2.1`) and Rust (`smoltcp`) doing DHCPv4, DNS, 3/3 ICMP ping, and SHA-256 HTTP (`snp_handles=0`):
   - **Ethernet (8)**: `virtio_net`, `vmxnet3`, `e1000e`, `e1000`, `igb`, `8139cp`, `pcnet32`, `ne2k_pci`
   - **Wi-Fi (1)**: `sim80211` (active scan, Open Auth/Assoc, WPA2-PSK 4-way handshake, AES-CCMP-128 encrypted DHCP/DNS/ICMP/HTTP)
 - **Hardware-verified load + `-ENODEV` in QEMU OVMF (27)**:
@@ -71,17 +70,16 @@ Elastic CMake options:
 
 **Pure C (`host-c/include/uefi_drivers.h`, zero libc / zero lwIP dep):**
 ```c
-struct udrv_pci_dev devs[32];
-size_t n = udrv_pci_find(bs, img, UDRV_PCI_ANY_ID, UDRV_PCI_ANY_ID, devs, 32);
 struct udrv_net *net = udrv_net_open(bs, udrv_buf, udrv_len, devs, n, NULL, NULL);
+if (!net) net = udrv_net_open_snp(bs, img, 0); /* fallback to firmware UEFI SNP */
 /* Exchange raw Ethernet frames via udrv_net_send_raw() / udrv_net_recv_raw(). */
 ```
 
 **Rust (`crates/uefi-drivers`, thin `#![no_std]` FFI wrapper over `host-c/`):**
 ```rust
 use uefi_drivers::{DdeNetDevice, find_pci_devices};
-let pci = find_pci_devices(Some(0x8086), Some(0x100e)).remove(0);
-let mut dev = DdeNetDevice::load_and_probe(&udrv_bytes, &pci, None)?;
+let mut dev = DdeNetDevice::load_and_probe(&udrv_bytes, &pci, None)
+    .or_else(|_| DdeNetDevice::open_native_snp(0))?;
 // Plug `dev` directly into `smoltcp::iface::Interface`, or call `send_raw`/`recv_raw`.
 ```
 

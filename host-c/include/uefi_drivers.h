@@ -69,9 +69,13 @@ struct udrv_net *udrv_net_open_with_fw(EFI_BOOT_SERVICES *bs,
                                        const struct udrv_pci_dev *devs, size_t num_devs,
                                        udrv_log_fn log_fn, void *log_ctx,
                                        udrv_fw_fn fw_fn, void *fw_ctx);
+struct udrv_net *udrv_net_open_snp(EFI_BOOT_SERVICES *bs,
+                                   EFI_HANDLE image_handle,
+                                   size_t index);
 
 void     udrv_net_mac(const struct udrv_net *net, uint8_t out_mac[6]);
 int      udrv_net_is_wifi(const struct udrv_net *net);
+int      udrv_net_is_native_snp(const struct udrv_net *net);
 int      udrv_net_link_up(struct udrv_net *net);
 int32_t  udrv_net_poll(struct udrv_net *net);
 int      udrv_net_send_raw(struct udrv_net *net, const uint8_t *frame, size_t len);

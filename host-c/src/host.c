@@ -53,9 +53,17 @@ struct udrv_module {
 };
 
 struct udrv_net {
-    struct udrv_module mod;
-    uint8_t            mac[6];
+    struct udrv_module           mod;
+    uint8_t                      mac[6];
+    int                          is_snp;
+    int                          snp_exclusive;
+    EFI_HANDLE                   snp_handle;
+    EFI_HANDLE                   image_handle;
+    EFI_SIMPLE_NETWORK_PROTOCOL *snp;
+    uint8_t                      snp_tx_buf[2048];
 };
+
+static const EFI_GUID g_host_snp_guid = EFI_SIMPLE_NETWORK_PROTOCOL_GUID;
 
 static inline uint64_t read_tsc(void)
 {
@@ -458,6 +466,73 @@ struct udrv_net *udrv_net_open(EFI_BOOT_SERVICES *bs,
                                  log_fn, log_ctx, NULL, NULL);
 }
 
+struct udrv_net *udrv_net_open_snp(EFI_BOOT_SERVICES *bs,
+                                   EFI_HANDLE image_handle,
+                                   size_t index)
+{
+    if (!bs) {
+        return NULL;
+    }
+    UINTN num_handles = 0;
+    EFI_HANDLE *handles = NULL;
+    if (EFI_ERROR(bs->LocateHandleBuffer(ByProtocol, &g_host_snp_guid, NULL,
+                                         &num_handles, &handles)) ||
+        !handles || index >= (size_t)num_handles) {
+        if (handles) {
+            bs->FreePool(handles);
+        }
+        return NULL;
+    }
+    EFI_HANDLE snp_handle = handles[index];
+    bs->FreePool(handles);
+
+    /* Open EXCLUSIVE so firmware upper layers (e.g. MnpDxe) detach and stop
+     * consuming incoming frames out from under us. */
+    void *iface = NULL;
+    int exclusive = 1;
+    if (EFI_ERROR(bs->OpenProtocol(snp_handle, &g_host_snp_guid, &iface,
+                                   image_handle, NULL, EFI_OPEN_PROTOCOL_EXCLUSIVE)) || !iface) {
+        exclusive = 0;
+        if (EFI_ERROR(bs->HandleProtocol(snp_handle, &g_host_snp_guid, &iface)) || !iface) {
+            return NULL;
+        }
+    }
+
+    EFI_SIMPLE_NETWORK_PROTOCOL *snp = (EFI_SIMPLE_NETWORK_PROTOCOL *)iface;
+    if (snp->Mode && snp->Mode->State == 0u) {
+        (void)snp->Start(snp);
+    }
+    if (snp->Mode && snp->Mode->State == 1u) {
+        (void)snp->Initialize(snp, 0, 0);
+    }
+    (void)snp->ReceiveFilters(snp,
+                              EFI_SIMPLE_NETWORK_RECEIVE_UNICAST |
+                              EFI_SIMPLE_NETWORK_RECEIVE_BROADCAST,
+                              0, 0, 0, NULL);
+
+    void *mem = NULL;
+    if (EFI_ERROR(bs->AllocatePool(EfiBootServicesData, sizeof(struct udrv_net), &mem)) || !mem) {
+        if (exclusive && bs->CloseProtocol) {
+            (void)bs->CloseProtocol(snp_handle, &g_host_snp_guid, image_handle, NULL);
+        }
+        return NULL;
+    }
+    struct udrv_net *net = (struct udrv_net *)mem;
+    memset(net, 0, sizeof(*net));
+    net->mod.state.bs = bs;
+    net->mod.state.tsc_per_us = calibrate_tsc_per_us(bs);
+    net->mod.state.tsc_start = read_tsc();
+    net->is_snp = 1;
+    net->snp_exclusive = exclusive;
+    net->snp_handle = snp_handle;
+    net->image_handle = image_handle;
+    net->snp = snp;
+    if (snp->Mode) {
+        memcpy(net->mac, snp->Mode->CurrentAddress.Addr, 6);
+    }
+    return net;
+}
+
 void udrv_net_mac(const struct udrv_net *net, uint8_t out_mac[6])
 {
     if (!net || !out_mac) {
@@ -468,12 +543,32 @@ void udrv_net_mac(const struct udrv_net *net, uint8_t out_mac[6])
 
 int udrv_net_is_wifi(const struct udrv_net *net)
 {
-    return (net && net->mod.api.is_wifi != 0u) ? 1 : 0;
+    return (net && !net->is_snp && net->mod.api.is_wifi != 0u) ? 1 : 0;
+}
+
+int udrv_net_is_native_snp(const struct udrv_net *net)
+{
+    return (net && net->is_snp != 0) ? 1 : 0;
 }
 
 int udrv_net_link_up(struct udrv_net *net)
 {
-    if (!net || !net->mod.api.link_up) {
+    if (!net) {
+        return 0;
+    }
+    if (net->is_snp) {
+        if (!net->snp) {
+            return 0;
+        }
+        uint32_t irq = 0;
+        void *tx_done = NULL;
+        (void)net->snp->GetStatus(net->snp, &irq, &tx_done);
+        if (!net->snp->Mode || !net->snp->Mode->MediaPresentSupported) {
+            return 1;
+        }
+        return net->snp->Mode->MediaPresent ? 1 : 0;
+    }
+    if (!net->mod.api.link_up) {
         return 0;
     }
     return net->mod.api.link_up() != 0 ? 1 : 0;
@@ -481,7 +576,17 @@ int udrv_net_link_up(struct udrv_net *net)
 
 int32_t udrv_net_poll(struct udrv_net *net)
 {
-    if (!net || !net->mod.api.poll) {
+    if (!net) {
+        return -22;
+    }
+    if (net->is_snp) {
+        if (net->snp) {
+            void *tx_done = NULL;
+            (void)net->snp->GetStatus(net->snp, NULL, &tx_done);
+        }
+        return 0;
+    }
+    if (!net->mod.api.poll) {
         return -22;
     }
     return net->mod.api.poll();
@@ -489,7 +594,38 @@ int32_t udrv_net_poll(struct udrv_net *net)
 
 int udrv_net_send_raw(struct udrv_net *net, const uint8_t *frame, size_t len)
 {
-    if (!net || !frame || len == 0 || !net->mod.api.tx_packet) {
+    if (!net || !frame || len == 0) {
+        return 0;
+    }
+    if (net->is_snp) {
+        if (!net->snp || len > sizeof(net->snp_tx_buf)) {
+            return 0;
+        }
+        size_t wire_len = len < 60u ? 60u : len;
+        memcpy(net->snp_tx_buf, frame, len);
+        if (wire_len > len) {
+            memset(net->snp_tx_buf + len, 0, wire_len - len);
+        }
+        for (int tries = 0; tries < 200000; ++tries) {
+            void *tx_done = NULL;
+            (void)net->snp->GetStatus(net->snp, NULL, &tx_done);
+            EFI_STATUS st = net->snp->Transmit(net->snp, 0, wire_len, net->snp_tx_buf,
+                                               NULL, NULL, NULL);
+            if (!EFI_ERROR(st)) {
+                for (int r = 0; r < 200000; ++r) {
+                    tx_done = NULL;
+                    (void)net->snp->GetStatus(net->snp, NULL, &tx_done);
+                    if (tx_done == (void *)net->snp_tx_buf) {
+                        break;
+                    }
+                }
+                net->mod.state.tx_count++;
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (!net->mod.api.tx_packet) {
         return 0;
     }
     if (net->mod.api.tx_packet(frame, len) == 0) {
@@ -503,6 +639,20 @@ size_t udrv_net_recv_raw(struct udrv_net *net, uint8_t *out_buf, size_t buf_cap)
 {
     if (!net || !out_buf || buf_cap == 0) {
         return 0;
+    }
+    if (net->is_snp) {
+        if (!net->snp) {
+            return 0;
+        }
+        UINTN hdr_sz = 0;
+        UINTN buf_sz = buf_cap;
+        EFI_STATUS st = net->snp->Receive(net->snp, &hdr_sz, &buf_sz, out_buf,
+                                          NULL, NULL, NULL);
+        if (EFI_ERROR(st)) {
+            return 0;
+        }
+        net->mod.state.rx_count++;
+        return (size_t)buf_sz;
     }
     struct udrv_rx_ring *ring = net->mod.state.rx_ring;
     if (!ring) {
@@ -589,7 +739,14 @@ void udrv_net_close(struct udrv_net *net)
         return;
     }
     EFI_BOOT_SERVICES *bs = net->mod.state.bs;
-    teardown_module_inplace(&net->mod);
+    if (net->is_snp) {
+        if (net->snp_exclusive && bs && bs->CloseProtocol) {
+            (void)bs->CloseProtocol(net->snp_handle, &g_host_snp_guid,
+                                    net->image_handle, NULL);
+        }
+    } else {
+        teardown_module_inplace(&net->mod);
+    }
     if (bs) {
         bs->FreePool(net);
     }

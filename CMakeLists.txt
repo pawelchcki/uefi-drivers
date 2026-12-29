@@ -153,7 +153,7 @@ if(UEFI_DRIVERS_BUILD_C_HOST AND UEFI_DRIVERS_BUILD_C_EXAMPLES)
     set(_have_c_load TRUE)
 endif()
 
-if(BUILD_TESTING AND Python3_FOUND AND QEMU_EXECUTABLE AND UEFI_DRIVERS_LINUX_SRC AND EXISTS "${UEFI_DRIVERS_LINUX_SRC}/drivers/net")
+if(BUILD_TESTING AND Python3_FOUND AND QEMU_EXECUTABLE)
     set(_qemu_env)
     if(UEFI_DRIVERS_QEMU_ACCEL)
         list(APPEND _qemu_env "QEMU_ACCEL=${UEFI_DRIVERS_QEMU_ACCEL}")
@@ -169,6 +169,21 @@ if(BUILD_TESTING AND Python3_FOUND AND QEMU_EXECUTABLE AND UEFI_DRIVERS_LINUX_SR
             set_tests_properties("${TEST_NAME}" PROPERTIES ENVIRONMENT "${_qemu_env}")
         endif()
     endmacro()
+
+    # Native firmware UEFI SNP tests (OVMF VirtioNetDxe, zero .udrv / zero Linux source needed!)
+    if(_have_c_lwip)
+        udrv_add_qemu_test("qemu_c_eth_native_snp" "qemu;c-lwip;eth;live;native-snp"
+            "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/qemu/test_eth_driver.py"
+            --efi "${C_NET_DEMO_EFI}" --native-snp --device virtio-net-pci)
+    endif()
+    if(_rust_enabled)
+        udrv_add_qemu_test("qemu_rust_eth_native_snp" "qemu;rust-smoltcp;eth;live;native-snp"
+            "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/qemu/test_eth_driver.py"
+            --efi "${RUST_NET_DEMO_EFI}" --native-snp --device virtio-net-pci)
+    endif()
+endif()
+
+if(BUILD_TESTING AND Python3_FOUND AND QEMU_EXECUTABLE AND UEFI_DRIVERS_LINUX_SRC AND EXISTS "${UEFI_DRIVERS_LINUX_SRC}/drivers/net")
 
     # 8 live QEMU-emulated PCI Ethernet drivers (DHCP + DNS + 3/3 ICMP + 64 KiB SHA-256 HTTP)
     set(LIVE_ETH_SPECS

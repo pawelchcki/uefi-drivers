@@ -64,19 +64,25 @@ def find_ovmf():
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Test a .udrv PCI Ethernet driver in QEMU OVMF.")
-    ap.add_argument("--efi", required=True, help="Path to e1000-demo.efi")
-    ap.add_argument("--udrv", required=True, help="Path to <driver>.udrv")
-    ap.add_argument("--device", default="e1000", help="QEMU -device model (e.g. e1000e, rtl8139, pcnet, ne2k_pci, vmxnet3, igb, virtio-net-pci)")
+    ap = argparse.ArgumentParser(description="Test a .udrv PCI Ethernet driver (or native UEFI SNP) in QEMU OVMF.")
+    ap.add_argument("--efi", required=True, help="Path to c-net-demo.efi or e1000-demo.efi")
+    ap.add_argument("--udrv", help="Path to <driver>.udrv (omit when using --native-snp)")
+    ap.add_argument("--native-snp", action="store_true", help="Test firmware-provided native UEFI SNP (no .udrv on ESP)")
+    ap.add_argument("--device", default="", help="QEMU -device model (default: virtio-net-pci for --native-snp, e1000 otherwise)")
     ap.add_argument("--mac", default="52:54:00:de:ad:01", help="NIC MAC address")
     ap.add_argument("--machine", default="q35", help="QEMU machine type (default: q35)")
     ap.add_argument("--load-only", action="store_true", help="Verify ELF load + drivers>=1 + -ENODEV against unmatched PCI device")
     ap.add_argument("--timeout", type=int, default=90, help="QEMU timeout in seconds")
     args = ap.parse_args()
 
+    if not args.native_snp and not args.udrv:
+        ap.error("--udrv is required unless --native-snp is set")
+    if not args.device:
+        args.device = "virtio-net-pci" if args.native_snp else "e1000"
+
     efi_bin = pathlib.Path(args.efi)
-    udrv_bin = pathlib.Path(args.udrv)
-    udrv_size = udrv_bin.stat().st_size
+    udrv_bin = pathlib.Path(args.udrv) if args.udrv else None
+    udrv_size = udrv_bin.stat().st_size if udrv_bin else 0
     qemu = shutil.which(os.environ.get("QEMU", "qemu-system-x86_64"))
     if not qemu:
         raise FileNotFoundError("qemu-system-x86_64 not found in PATH")
@@ -97,7 +103,8 @@ def main():
             (esp_dir / "EFI" / "BOOT").mkdir(parents=True)
             (esp_dir / "EFI" / "UEFIDRV").mkdir(parents=True)
             shutil.copyfile(efi_bin, esp_dir / "EFI" / "BOOT" / "BOOTX64.EFI")
-            shutil.copyfile(udrv_bin, esp_dir / "EFI" / "UEFIDRV" / "DRIVER.UDRV")
+            if udrv_bin is not None:
+                shutil.copyfile(udrv_bin, esp_dir / "EFI" / "UEFIDRV" / "DRIVER.UDRV")
             if args.load_only:
                 (esp_dir / "EFI" / "UEFIDRV" / "LOADONLY").write_bytes(b"1\n")
 
@@ -141,13 +148,17 @@ def main():
                     )
                 print(f"PASS: {udrv_bin.name} loaded & verified -ENODEV inside UEFI!", flush=True)
             else:
+                expected_backend = "backend=native_snp" if args.native_snp else "backend=linux_udrv"
+                if expected_backend not in output:
+                    raise AssertionError(f"Missing backend marker:\n  expected: {expected_backend}")
                 expected_dns = "dns_resolved host=localhost ip=127.0.0.1"
                 if expected_dns not in output:
                     raise AssertionError(f"Missing DNS marker:\n  expected: {expected_dns}")
                 expected = f"UDRV_E1000_PASS mac={args.mac.lower()} ip=10.0.2.15 icmp=3/3 tcp_bytes=65536 sha256={expected_sha256}"
                 if expected not in output:
                     raise AssertionError(f"Missing pass marker:\n  expected: {expected}")
-                print(f"PASS: {udrv_bin.name} drove QEMU -device {args.device} inside UEFI!", flush=True)
+                label = "OVMF native SNP" if args.native_snp else udrv_bin.name
+                print(f"PASS: {label} drove QEMU -device {args.device} inside UEFI!", flush=True)
     finally:
         if server is not None:
             server.shutdown()
