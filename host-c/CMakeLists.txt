@@ -6,6 +6,10 @@ include(FetchContent)
 
 find_program(OBJCOPY_EXECUTABLE NAMES objcopy REQUIRED)
 
+option(UEFI_DRIVERS_BUILD_C_EXAMPLES "Build pure-C UEFI example apps" ON)
+option(UEFI_DRIVERS_BUILD_LWIP_EXAMPLES "Build lwIP 2.2.1 pure-C UEFI network examples" ON)
+option(UEFI_DRIVERS_BUILD_BENCHMARKS "Build pure-C UEFI L2/SNP benchmark app (c-bench.efi)" ON)
+
 set(UDRV_ABI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../abi")
 set(UDRV_LDS "${CMAKE_CURRENT_SOURCE_DIR}/src/efi_x86_64.lds")
 
@@ -53,90 +57,6 @@ target_include_directories(uefi_drivers_host PUBLIC
 
 target_compile_options(uefi_drivers_host PRIVATE
     $<$<COMPILE_LANGUAGE:C>:${UDRV_COMMON_CFLAGS}>
-)
-
-# ---------------------------------------------------------------------------
-# Upstream lwIP 2.2.1 (NO_SYS=1, zero libc) — ONLY for C network examples
-# ---------------------------------------------------------------------------
-set(LWIP_SRC "" CACHE PATH "Optional local path to lwIP 2.2.1 source tree (for offline builds)")
-if(LWIP_SRC)
-    set(LWIP_SOURCE_DIR "${LWIP_SRC}")
-else()
-    FetchContent_Declare(
-        lwip
-        URL https://github.com/lwip-tcpip/lwip/archive/refs/tags/STABLE-2_2_1_RELEASE.tar.gz
-        SOURCE_SUBDIR src
-        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-    )
-    FetchContent_MakeAvailable(lwip)
-    set(LWIP_SOURCE_DIR "${lwip_SOURCE_DIR}")
-endif()
-
-set(LWIP_PORT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/examples/lwip_port")
-
-file(GLOB LWIP_CORE_SRCS CONFIGURE_DEPENDS
-    "${LWIP_SOURCE_DIR}/src/core/*.c"
-    "${LWIP_SOURCE_DIR}/src/core/ipv4/*.c"
-)
-
-# Freestanding lwIP system glue (sys_now, PRNG, assert, string helpers)
-add_library(lwip_uefi_sys STATIC
-    examples/lwip_port/lwip_sys.c
-)
-
-target_include_directories(lwip_uefi_sys PRIVATE
-    "${LWIP_PORT_DIR}"
-    "${LWIP_SOURCE_DIR}/src/include"
-    "${CMAKE_CURRENT_SOURCE_DIR}/examples"
-)
-
-target_compile_options(lwip_uefi_sys PRIVATE
-    $<$<COMPILE_LANGUAGE:C>:${UDRV_COMMON_CFLAGS}>
-)
-
-target_link_libraries(lwip_uefi_sys PUBLIC
-    uefi_drivers_host
-)
-
-add_library(lwip_uefi STATIC
-    ${LWIP_CORE_SRCS}
-    "${LWIP_SOURCE_DIR}/src/netif/ethernet.c"
-)
-
-target_include_directories(lwip_uefi
-    PUBLIC
-        "${LWIP_PORT_DIR}"
-        "${LWIP_SOURCE_DIR}/src/include"
-    PRIVATE
-        "${LWIP_PORT_DIR}/libc_shim"
-)
-
-target_compile_options(lwip_uefi PRIVATE
-    $<$<COMPILE_LANGUAGE:C>:${UDRV_FREESTANDING_CFLAGS}>
-)
-
-target_link_libraries(lwip_uefi PUBLIC
-    lwip_uefi_sys
-)
-
-# Adapter + SHA-256 (compiled strictly with -Wall -Wextra)
-add_library(udrv_lwip_adapter STATIC
-    examples/lwip_port/udrv_lwip.c
-    examples/sha256.c
-)
-
-target_include_directories(udrv_lwip_adapter PUBLIC
-    "${LWIP_PORT_DIR}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/examples"
-)
-
-target_compile_options(udrv_lwip_adapter PRIVATE
-    $<$<COMPILE_LANGUAGE:C>:${UDRV_COMMON_CFLAGS}>
-)
-
-target_link_libraries(udrv_lwip_adapter PUBLIC
-    lwip_uefi
-    uefi_drivers_host
 )
 
 # ---------------------------------------------------------------------------
@@ -207,16 +127,110 @@ function(add_uefi_efi_app TARGET_NAME EFI_FILENAME)
     add_custom_target("${TARGET_NAME}" ALL DEPENDS "${EFI_OUTPUT}")
 endfunction()
 
-add_uefi_efi_app(c_net_demo c-net-demo.efi
-    SOURCES examples/net_demo.c
-    LIBS udrv_lwip_adapter
-)
+if(UEFI_DRIVERS_BUILD_C_EXAMPLES)
+    add_uefi_efi_app(c_driver_load_demo c-driver-load-demo.efi
+        SOURCES examples/driver_load_demo.c
+    )
+endif()
 
-add_uefi_efi_app(c_wifi_wpa2_demo c-wifi-wpa2-demo.efi
-    SOURCES examples/wifi_wpa2_demo.c
-    LIBS udrv_lwip_adapter
-)
+if(UEFI_DRIVERS_BUILD_BENCHMARKS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/bench_l2.c")
+    add_uefi_efi_app(c_bench c-bench.efi
+        SOURCES examples/bench_l2.c
+    )
+endif()
 
-add_uefi_efi_app(c_driver_load_demo c-driver-load-demo.efi
-    SOURCES examples/driver_load_demo.c
-)
+# ---------------------------------------------------------------------------
+# Upstream lwIP 2.2.1 (NO_SYS=1, zero libc) — ONLY for C network examples
+# ---------------------------------------------------------------------------
+if(UEFI_DRIVERS_BUILD_C_EXAMPLES AND UEFI_DRIVERS_BUILD_LWIP_EXAMPLES)
+    set(LWIP_SRC "" CACHE PATH "Optional local path to lwIP 2.2.1 source tree (for offline builds)")
+    if(LWIP_SRC)
+        set(LWIP_SOURCE_DIR "${LWIP_SRC}")
+    else()
+        FetchContent_Declare(
+            lwip
+            URL https://github.com/lwip-tcpip/lwip/archive/refs/tags/STABLE-2_2_1_RELEASE.tar.gz
+            SOURCE_SUBDIR src
+            DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+        )
+        FetchContent_MakeAvailable(lwip)
+        set(LWIP_SOURCE_DIR "${lwip_SOURCE_DIR}")
+    endif()
+
+    set(LWIP_PORT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/examples/lwip_port")
+
+    file(GLOB LWIP_CORE_SRCS CONFIGURE_DEPENDS
+        "${LWIP_SOURCE_DIR}/src/core/*.c"
+        "${LWIP_SOURCE_DIR}/src/core/ipv4/*.c"
+    )
+
+    # Freestanding lwIP system glue (sys_now, PRNG, assert, string helpers)
+    add_library(lwip_uefi_sys STATIC
+        examples/lwip_port/lwip_sys.c
+    )
+
+    target_include_directories(lwip_uefi_sys PRIVATE
+        "${LWIP_PORT_DIR}"
+        "${LWIP_SOURCE_DIR}/src/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/examples"
+    )
+
+    target_compile_options(lwip_uefi_sys PRIVATE
+        $<$<COMPILE_LANGUAGE:C>:${UDRV_COMMON_CFLAGS}>
+    )
+
+    target_link_libraries(lwip_uefi_sys PUBLIC
+        uefi_drivers_host
+    )
+
+    add_library(lwip_uefi STATIC
+        ${LWIP_CORE_SRCS}
+        "${LWIP_SOURCE_DIR}/src/netif/ethernet.c"
+    )
+
+    target_include_directories(lwip_uefi
+        PUBLIC
+            "${LWIP_PORT_DIR}"
+            "${LWIP_SOURCE_DIR}/src/include"
+        PRIVATE
+            "${LWIP_PORT_DIR}/libc_shim"
+    )
+
+    target_compile_options(lwip_uefi PRIVATE
+        $<$<COMPILE_LANGUAGE:C>:${UDRV_FREESTANDING_CFLAGS}>
+    )
+
+    target_link_libraries(lwip_uefi PUBLIC
+        lwip_uefi_sys
+    )
+
+    # Adapter + SHA-256 (compiled strictly with -Wall -Wextra)
+    add_library(udrv_lwip_adapter STATIC
+        examples/lwip_port/udrv_lwip.c
+        examples/sha256.c
+    )
+
+    target_include_directories(udrv_lwip_adapter PUBLIC
+        "${LWIP_PORT_DIR}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/examples"
+    )
+
+    target_compile_options(udrv_lwip_adapter PRIVATE
+        $<$<COMPILE_LANGUAGE:C>:${UDRV_COMMON_CFLAGS}>
+    )
+
+    target_link_libraries(udrv_lwip_adapter PUBLIC
+        lwip_uefi
+        uefi_drivers_host
+    )
+
+    add_uefi_efi_app(c_net_demo c-net-demo.efi
+        SOURCES examples/net_demo.c
+        LIBS udrv_lwip_adapter
+    )
+
+    add_uefi_efi_app(c_wifi_wpa2_demo c-wifi-wpa2-demo.efi
+        SOURCES examples/wifi_wpa2_demo.c
+        LIBS udrv_lwip_adapter
+    )
+endif()

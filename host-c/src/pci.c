@@ -220,8 +220,19 @@ size_t udrv_count_snp(EFI_BOOT_SERVICES *bs)
 
 size_t udrv_disconnect_snp_on_pci_net(EFI_BOOT_SERVICES *bs, EFI_HANDLE image_handle)
 {
-    if (!bs) {
-        return 0;
+    if (!bs || !bs->DisconnectController) {
+        return udrv_count_snp(bs);
+    }
+    /* First disconnect any upper-layer UEFI network drivers (MnpDxe/ArpDxe/etc.)
+     * attached to SNP handles so the underlying PCI NIC driver can detach cleanly. */
+    UINTN num_snp = 0;
+    EFI_HANDLE *snp_handles = NULL;
+    if (!EFI_ERROR(bs->LocateHandleBuffer(ByProtocol, &g_snp_guid, NULL,
+                                          &num_snp, &snp_handles)) && snp_handles) {
+        for (UINTN i = 0; i < num_snp; ++i) {
+            (void)bs->DisconnectController(snp_handles[i], NULL, NULL);
+        }
+        bs->FreePool(snp_handles);
     }
     void *mem = NULL;
     if (EFI_ERROR(bs->AllocatePool(EfiBootServicesData,
@@ -231,7 +242,7 @@ size_t udrv_disconnect_snp_on_pci_net(EFI_BOOT_SERVICES *bs, EFI_HANDLE image_ha
     struct udrv_pci_dev *devs = (struct udrv_pci_dev *)mem;
     size_t n = udrv_pci_find(bs, image_handle, UDRV_PCI_ANY_ID, UDRV_PCI_ANY_ID, devs, 64);
     for (size_t i = 0; i < n; ++i) {
-        if ((devs[i].class_rev >> 24) == 0x02u && devs[i].handle && bs->DisconnectController) {
+        if ((devs[i].class_rev >> 24) == 0x02u && devs[i].handle) {
             (void)bs->DisconnectController(devs[i].handle, NULL, NULL);
         }
     }

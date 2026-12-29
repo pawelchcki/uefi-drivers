@@ -439,26 +439,86 @@ _Static_assert(offsetof(EFI_PCI_IO_PROTOCOL, Attributes) == 120, "PCI_IO.Attribu
 #define EFI_SIMPLE_NETWORK_PROTOCOL_GUID \
     { 0xA19832B9u, 0xAC25u, 0x11D3u, { 0x9Au, 0x2Du, 0x00u, 0x90u, 0x27u, 0x3Fu, 0xC1u, 0x4Du } }
 
-typedef struct _EFI_SIMPLE_NETWORK_PROTOCOL {
+#define EFI_SIMPLE_NETWORK_RECEIVE_UNICAST               0x01u
+#define EFI_SIMPLE_NETWORK_RECEIVE_MULTICAST             0x02u
+#define EFI_SIMPLE_NETWORK_RECEIVE_BROADCAST             0x04u
+#define EFI_SIMPLE_NETWORK_RECEIVE_PROMISCUOUS           0x08u
+
+typedef struct {
+    uint8_t Addr[32];
+} EFI_MAC_ADDRESS;
+
+typedef struct {
+    uint32_t        State;
+    uint32_t        HwAddressSize;
+    uint32_t        MediaHeaderSize;
+    uint32_t        MaxPacketSize;
+    uint32_t        NvRamSize;
+    uint32_t        NvRamAccessSize;
+    uint32_t        ReceiveFilterMask;
+    uint32_t        ReceiveFilterSetting;
+    uint32_t        MaxMCastFilterCount;
+    uint32_t        MCastFilterCount;
+    EFI_MAC_ADDRESS MCastFilter[16];
+    EFI_MAC_ADDRESS CurrentAddress;
+    EFI_MAC_ADDRESS BroadcastAddress;
+    EFI_MAC_ADDRESS PermanentAddress;
+    uint8_t         IfType;
+    BOOLEAN         MacAddressChangeable;
+    BOOLEAN         MultipleTxSupported;
+    BOOLEAN         MediaPresentSupported;
+    BOOLEAN         MediaPresent;
+} EFI_SIMPLE_NETWORK_MODE;
+
+_Static_assert(offsetof(EFI_SIMPLE_NETWORK_MODE, CurrentAddress) == 552,
+               "SNP_MODE.CurrentAddress offset");
+
+typedef struct _EFI_SIMPLE_NETWORK_PROTOCOL EFI_SIMPLE_NETWORK_PROTOCOL;
+
+struct _EFI_SIMPLE_NETWORK_PROTOCOL {
     uint64_t Revision;
-    void *Start;
-    void *Stop;
-    void *Initialize;
-    void *Reset;
-    void *Shutdown;
-    void *ReceiveFilters;
+    EFI_STATUS (EFIAPI *Start)(EFI_SIMPLE_NETWORK_PROTOCOL *This);
+    EFI_STATUS (EFIAPI *Stop)(EFI_SIMPLE_NETWORK_PROTOCOL *This);
+    EFI_STATUS (EFIAPI *Initialize)(EFI_SIMPLE_NETWORK_PROTOCOL *This,
+                                    UINTN ExtraRxBufferSize,
+                                    UINTN ExtraTxBufferSize);
+    EFI_STATUS (EFIAPI *Reset)(EFI_SIMPLE_NETWORK_PROTOCOL *This,
+                               BOOLEAN ExtendedVerification);
+    EFI_STATUS (EFIAPI *Shutdown)(EFI_SIMPLE_NETWORK_PROTOCOL *This);
+    EFI_STATUS (EFIAPI *ReceiveFilters)(EFI_SIMPLE_NETWORK_PROTOCOL *This,
+                                        uint32_t Enable,
+                                        uint32_t Disable,
+                                        BOOLEAN ResetMCastFilter,
+                                        UINTN MCastFilterCnt,
+                                        EFI_MAC_ADDRESS *MCastFilter);
     void *StationAddress;
     void *Statistics;
     void *MCastIpToMac;
     void *NvData;
-    void *GetStatus;
-    void *Transmit;
-    void *Receive;
+    EFI_STATUS (EFIAPI *GetStatus)(EFI_SIMPLE_NETWORK_PROTOCOL *This,
+                                   uint32_t *InterruptStatus,
+                                   void **TxBuf);
+    EFI_STATUS (EFIAPI *Transmit)(EFI_SIMPLE_NETWORK_PROTOCOL *This,
+                                  UINTN HeaderSize,
+                                  UINTN BufferSize,
+                                  void *Buffer,
+                                  EFI_MAC_ADDRESS *SrcAddr,
+                                  EFI_MAC_ADDRESS *DestAddr,
+                                  uint16_t *Protocol);
+    EFI_STATUS (EFIAPI *Receive)(EFI_SIMPLE_NETWORK_PROTOCOL *This,
+                                 UINTN *HeaderSize,
+                                 UINTN *BufferSize,
+                                 void *Buffer,
+                                 EFI_MAC_ADDRESS *SrcAddr,
+                                 EFI_MAC_ADDRESS *DestAddr,
+                                 uint16_t *Protocol);
     EFI_EVENT WaitForPacket;
-    void *Mode;
-} EFI_SIMPLE_NETWORK_PROTOCOL;
+    EFI_SIMPLE_NETWORK_MODE *Mode;
+};
 
 _Static_assert(offsetof(EFI_SIMPLE_NETWORK_PROTOCOL, WaitForPacket) == 112,
                "SNP.WaitForPacket offset");
+_Static_assert(offsetof(EFI_SIMPLE_NETWORK_PROTOCOL, Mode) == 120,
+               "SNP.Mode offset");
 
 #endif /* UEFI_MIN_H */

@@ -504,10 +504,15 @@ size_t udrv_net_recv_raw(struct udrv_net *net, uint8_t *out_buf, size_t buf_cap)
     if (!net || !out_buf || buf_cap == 0) {
         return 0;
     }
-    udrv_net_poll(net);
     struct udrv_rx_ring *ring = net->mod.state.rx_ring;
-    if (!ring || ring->count == 0) {
+    if (!ring) {
         return 0;
+    }
+    if (ring->count == 0) {
+        udrv_net_poll(net);
+        if (ring->count == 0) {
+            return 0;
+        }
     }
     struct udrv_rx_slot *slot = &ring->slots[ring->head];
     size_t n = slot->len;
