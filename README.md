@@ -3,7 +3,7 @@
 Run unmodified upstream Linux PCI Ethernet and Wi-Fi drivers inside UEFI — from pure libc-less C or `#![no_std]` Rust — with **no PXE ROM, no vendor SNP/Wi-Fi protocols, no libc, and no GNU-EFI**.
 
 ```text
-  Pure-C Examples (lwIP 2.2.1)   |   Thin #![no_std] Rust Wrapper (smoltcp 0.13)
+  Pure-C Examples (lwIP 2.2.1)   |   Thin #![no_std] Rust Wrapper (smoltcp 0.14)
                \                 |                 /
                 v                v                v
         Pure Libc-less C UEFI Host (host-c/) — Single Source of Truth
