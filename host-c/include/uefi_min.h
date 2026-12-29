@@ -319,4 +319,11 @@ _Static_assert(offsetof(EFI_LOADED_IMAGE_PROTOCOL, DeviceHandle) == 24 && offset
 _Static_assert(offsetof(EFI_PCI_IO_PROTOCOL, Pci) == 48 && offsetof(EFI_PCI_IO_PROTOCOL, GetLocation) == 112 && offsetof(EFI_PCI_IO_PROTOCOL, Attributes) == 120, "PCI_IO");
 _Static_assert(offsetof(EFI_SIMPLE_NETWORK_MODE, CurrentAddress) == 552 && offsetof(EFI_SIMPLE_NETWORK_PROTOCOL, Mode) == 120, "SNP");
 
+/* Freestanding memory primitives (provided by host-c/src/mem.c or Rust compiler_builtins) */
+void  *memcpy(void *dst, const void *src, size_t n);
+void  *memmove(void *dst, const void *src, size_t n);
+void  *memset(void *dst, int c, size_t n);
+int    memcmp(const void *a, const void *b, size_t n);
+size_t strlen(const char *s);
+
 #endif /* UEFI_MIN_H */

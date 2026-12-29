@@ -1,11 +1,6 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0
- *
- * Clean lwIP 2.2.1 (NO_SYS=1) netif adapter and DHCP / DNS / ICMP / TCP-HTTP
- * helpers over udrv_net (zero libc).
+ * Freestanding lwIP 2.2.1 (NO_SYS=1) netif adapter and DHCP/DNS/ICMP/HTTP helpers.
  */
-#include <stddef.h>
-#include <stdint.h>
-
 #include "udrv_lwip.h"
 
 #include "lwip/init.h"
@@ -23,31 +18,25 @@
 #include "lwip/prot/ip4.h"
 #include "netif/ethernet.h"
 
-extern void  *memcpy(void *dst, const void *src, size_t n);
-extern void  *memset(void *dst, int c, size_t n);
-extern int    memcmp(const void *a, const void *b, size_t n);
-extern size_t strlen(const char *s);
-
 static int g_lwip_inited = 0;
 
-static uint32_t ip4_to_host_u32(const ip4_addr_t *addr)
+static uint32_t ip4_to_u32(const ip4_addr_t *a)
 {
-    if (!addr) {
-        return 0;
-    }
-    return ((uint32_t)ip4_addr1(addr) << 24) |
-           ((uint32_t)ip4_addr2(addr) << 16) |
-           ((uint32_t)ip4_addr3(addr) << 8)  |
-           ((uint32_t)ip4_addr4(addr));
+    if (!a) return 0;
+    return ((uint32_t)ip4_addr1(a) << 24) | ((uint32_t)ip4_addr2(a) << 16) |
+           ((uint32_t)ip4_addr3(a) << 8)  | (uint32_t)ip4_addr4(a);
 }
 
-static void host_u32_to_ip_addr(uint32_t ip_host, ip_addr_t *out)
+static void u32_to_ip_addr(uint32_t ip, ip_addr_t *out)
 {
-    IP_ADDR4(out,
-             (u8_t)((ip_host >> 24) & 0xFFu),
-             (u8_t)((ip_host >> 16) & 0xFFu),
-             (u8_t)((ip_host >> 8)  & 0xFFu),
-             (u8_t)(ip_host & 0xFFu));
+    IP_ADDR4(out, (u8_t)(ip >> 24), (u8_t)(ip >> 16), (u8_t)(ip >> 8), (u8_t)ip);
+}
+
+static void lwip_poll_step(struct udrv_lwip *st)
+{
+    if (udrv_lwip_poll(st) == 0) {
+        st->bs->Stall(1000);
+    }
 }
 
 /* ---- lwIP netif callbacks ---- */
@@ -55,21 +44,14 @@ static void host_u32_to_ip_addr(uint32_t ip_host, ip_addr_t *out)
 static err_t udrv_netif_linkoutput(struct netif *netif, struct pbuf *p)
 {
     struct udrv_lwip *st = (struct udrv_lwip *)netif->state;
-    if (!st || !p || p->tot_len == 0 || p->tot_len > sizeof(st->tx_buf)) {
-        return ERR_BUF;
-    }
+    if (!st || !p || p->tot_len == 0 || p->tot_len > sizeof(st->tx_buf)) return ERR_BUF;
+    if (pbuf_copy_partial(p, st->tx_buf, p->tot_len, 0) != p->tot_len) return ERR_BUF;
 
-    u16_t copied = pbuf_copy_partial(p, st->tx_buf, p->tot_len, 0);
-    if (copied != p->tot_len) {
-        return ERR_BUF;
-    }
-
-    size_t total = (size_t)copied;
+    size_t total = p->tot_len;
     if (total < 60u) {
         memset(st->tx_buf + total, 0, 60u - total);
         total = 60u;
     }
-
     return udrv_net_send_raw(st->dev, st->tx_buf, total) ? ERR_OK : ERR_IF;
 }
 
@@ -89,23 +71,18 @@ static err_t udrv_netif_init(struct netif *netif)
 
 int udrv_lwip_init(struct udrv_lwip *st, EFI_BOOT_SERVICES *bs, struct udrv_net *dev)
 {
-    if (!st || !bs || !dev) {
-        return -1;
-    }
+    if (!st || !bs || !dev) return -1;
     memset(st, 0, sizeof(*st));
     st->bs = bs;
     st->dev = dev;
-
     udrv_lwip_set_clock_dev(dev);
 
     if (!g_lwip_inited) {
         lwip_init();
         g_lwip_inited = 1;
     }
-
     ip4_addr_t zero_ip;
     ip4_addr_set_zero(&zero_ip);
-
     if (!netif_add(&st->netif, &zero_ip, &zero_ip, &zero_ip,
                    st, udrv_netif_init, ethernet_input)) {
         return -2;
@@ -119,208 +96,139 @@ int udrv_lwip_init(struct udrv_lwip *st, EFI_BOOT_SERVICES *bs, struct udrv_net 
 int udrv_lwip_poll(struct udrv_lwip *st)
 {
     int rx_frames = 0;
-
     for (int i = 0; i < 64; ++i) {
         size_t n = udrv_net_recv_raw(st->dev, st->rx_buf, sizeof(st->rx_buf));
-        if (n == 0) {
-            break;
-        }
+        if (n == 0) break;
         rx_frames++;
-        if (n > 0xFFFFu) {
-            continue;
-        }
+        if (n > 0xFFFFu) continue;
 
         struct pbuf *p = pbuf_alloc(PBUF_RAW, (u16_t)n, PBUF_POOL);
-        if (!p) {
-            continue;
-        }
-        if (pbuf_take(p, st->rx_buf, (u16_t)n) != ERR_OK) {
-            pbuf_free(p);
-            continue;
-        }
-        if (st->netif.input(p, &st->netif) != ERR_OK) {
+        if (!p) continue;
+        if (pbuf_take(p, st->rx_buf, (u16_t)n) != ERR_OK ||
+            st->netif.input(p, &st->netif) != ERR_OK) {
             pbuf_free(p);
         }
     }
-
     sys_check_timeouts();
     return rx_frames;
 }
 
-uint32_t udrv_lwip_local_ip(const struct udrv_lwip *st)
-{
-    return ip4_to_host_u32(netif_ip4_addr(&st->netif));
-}
-
-uint32_t udrv_lwip_netmask(const struct udrv_lwip *st)
-{
-    return ip4_to_host_u32(netif_ip4_netmask(&st->netif));
-}
-
-uint32_t udrv_lwip_gateway_ip(const struct udrv_lwip *st)
-{
-    return ip4_to_host_u32(netif_ip4_gw(&st->netif));
-}
+uint32_t udrv_lwip_local_ip(const struct udrv_lwip *st)   { return ip4_to_u32(netif_ip4_addr(&st->netif)); }
+uint32_t udrv_lwip_netmask(const struct udrv_lwip *st)    { return ip4_to_u32(netif_ip4_netmask(&st->netif)); }
+uint32_t udrv_lwip_gateway_ip(const struct udrv_lwip *st) { return ip4_to_u32(netif_ip4_gw(&st->netif)); }
 
 uint32_t udrv_lwip_dns_ip(const struct udrv_lwip *st)
 {
     (void)st;
     const ip_addr_t *srv = dns_getserver(0);
-    if (!srv || ip_addr_isany(srv)) {
-        return 0;
-    }
-    return ip4_to_host_u32(ip_2_ip4(srv));
+    return (srv && !ip_addr_isany(srv)) ? ip4_to_u32(ip_2_ip4(srv)) : 0;
 }
 
 void udrv_lwip_set_dns(uint32_t dns_ip_host)
 {
     ip_addr_t srv;
-    host_u32_to_ip_addr(dns_ip_host, &srv);
+    u32_to_ip_addr(dns_ip_host, &srv);
     dns_setserver(0, &srv);
 }
 
-/* ---- DHCPv4 (lwIP dhcp_start + dhcp_supplied_address) ---- */
+/* ---- DHCPv4 ---- */
 
 int udrv_lwip_dhcp(struct udrv_lwip *st, uint64_t timeout_ms)
 {
-    if (!st) {
-        return -1;
-    }
-    if (dhcp_start(&st->netif) != ERR_OK) {
-        return -2;
-    }
+    if (!st) return -1;
+    if (dhcp_start(&st->netif) != ERR_OK) return -2;
 
     uint64_t deadline = udrv_net_now_ms(st->dev) + timeout_ms;
     while (udrv_net_now_ms(st->dev) < deadline) {
-        int rx = udrv_lwip_poll(st);
-        if (dhcp_supplied_address(&st->netif)) {
-            return 0;
-        }
-        if (rx == 0) {
-            st->bs->Stall(1000);
-        }
+        if (dhcp_supplied_address(&st->netif)) return 0;
+        lwip_poll_step(st);
     }
     return -3;
 }
 
-/* ---- DNS (lwIP dns_gethostbyname) ---- */
+/* ---- DNS ---- */
 
-struct dns_wait_ctx {
+static struct {
     uint32_t  seq;
-    int       done;
-    int       ok;
+    int       done, ok;
     ip_addr_t addr;
-};
-
-static struct dns_wait_ctx g_dns_ctx;
+} g_dns;
 
 static void dns_found_cb(const char *name, const ip_addr_t *ipaddr, void *arg)
 {
     (void)name;
-    uint32_t expected_seq = (uint32_t)(uintptr_t)arg;
-    if (expected_seq != g_dns_ctx.seq) {
-        return;
-    }
-    if (ipaddr && !ip_addr_isany(ipaddr)) {
-        g_dns_ctx.addr = *ipaddr;
-        g_dns_ctx.ok = 1;
-    } else {
-        g_dns_ctx.ok = 0;
-    }
-    g_dns_ctx.done = 1;
+    if ((uint32_t)(uintptr_t)arg != g_dns.seq) return;
+    g_dns.ok = (ipaddr && !ip_addr_isany(ipaddr)) ? 1 : 0;
+    if (g_dns.ok) g_dns.addr = *ipaddr;
+    g_dns.done = 1;
 }
 
 int udrv_lwip_dns_resolve(struct udrv_lwip *st, const char *hostname,
                           uint32_t *out_ip, uint64_t timeout_ms)
 {
-    if (!st || !hostname || !out_ip) {
-        return -1;
-    }
+    if (!st || !hostname || !out_ip) return -1;
 
-    g_dns_ctx.seq++;
-    g_dns_ctx.done = 0;
-    g_dns_ctx.ok = 0;
-    ip_addr_set_zero(&g_dns_ctx.addr);
+    g_dns.seq++;
+    g_dns.done = 0;
+    g_dns.ok = 0;
+    ip_addr_set_zero(&g_dns.addr);
 
-    ip_addr_t immediate_addr;
-    ip_addr_set_zero(&immediate_addr);
-
-    err_t rc = dns_gethostbyname(hostname, &immediate_addr, dns_found_cb,
-                                 (void *)(uintptr_t)g_dns_ctx.seq);
+    ip_addr_t imm;
+    ip_addr_set_zero(&imm);
+    err_t rc = dns_gethostbyname(hostname, &imm, dns_found_cb, (void *)(uintptr_t)g_dns.seq);
     if (rc == ERR_OK) {
-        *out_ip = ip4_to_host_u32(ip_2_ip4(&immediate_addr));
+        *out_ip = ip4_to_u32(ip_2_ip4(&imm));
         return 0;
     }
-    if (rc != ERR_INPROGRESS) {
-        return -2;
-    }
+    if (rc != ERR_INPROGRESS) return -2;
 
     uint64_t deadline = udrv_net_now_ms(st->dev) + timeout_ms;
     while (udrv_net_now_ms(st->dev) < deadline) {
-        int rx = udrv_lwip_poll(st);
-        if (g_dns_ctx.done) {
-            if (g_dns_ctx.ok) {
-                *out_ip = ip4_to_host_u32(ip_2_ip4(&g_dns_ctx.addr));
-                return 0;
-            }
-            return -3;
-        }
-        if (rx == 0) {
-            st->bs->Stall(1000);
+        lwip_poll_step(st);
+        if (g_dns.done) {
+            if (!g_dns.ok) return -3;
+            *out_ip = ip4_to_u32(ip_2_ip4(&g_dns.addr));
+            return 0;
         }
     }
-
-    /* Invalidate callback token on timeout */
-    g_dns_ctx.seq++;
+    g_dns.seq++;
     return -4;
 }
 
-/* ---- ICMPv4 Ping (lwIP raw_pcb) ---- */
+/* ---- ICMPv4 Ping ---- */
 
 struct ping_ctx {
-    uint16_t       ident;
-    uint16_t       seq;
+    uint16_t       ident, seq;
     const uint8_t *payload;
     size_t         payload_len;
     int            got_reply;
 };
 
-static u8_t ping_recv_cb(void *arg, struct raw_pcb *pcb, struct pbuf *p,
-                         const ip_addr_t *addr)
+static u8_t ping_recv_cb(void *arg, struct raw_pcb *pcb, struct pbuf *p, const ip_addr_t *addr)
 {
     (void)pcb;
     (void)addr;
     struct ping_ctx *ctx = (struct ping_ctx *)arg;
-    if (!ctx || !p || p->tot_len < IP_HLEN + sizeof(struct icmp_echo_hdr)) {
-        return 0;
-    }
+    if (!ctx || !p || p->tot_len < IP_HLEN + sizeof(struct icmp_echo_hdr)) return 0;
 
     u8_t ver_ihl = 0;
     pbuf_copy_partial(p, &ver_ihl, 1, 0);
     u16_t ip_hlen = (u16_t)((ver_ihl & 0x0Fu) * 4u);
-    if (ip_hlen < IP_HLEN || p->tot_len < (u16_t)(ip_hlen + sizeof(struct icmp_echo_hdr))) {
-        return 0;
-    }
+    u16_t data_off = (u16_t)(ip_hlen + sizeof(struct icmp_echo_hdr));
+    if (ip_hlen < IP_HLEN || p->tot_len < data_off) return 0;
 
     struct icmp_echo_hdr iecho;
     pbuf_copy_partial(p, &iecho, sizeof(iecho), ip_hlen);
-
     if (iecho.type != ICMP_ER || iecho.code != 0 ||
-        iecho.id != lwip_htons(ctx->ident) ||
-        iecho.seqno != lwip_htons(ctx->seq)) {
+        iecho.id != lwip_htons(ctx->ident) || iecho.seqno != lwip_htons(ctx->seq)) {
         return 0;
     }
 
     if (ctx->payload_len > 0 && ctx->payload_len <= 128u) {
-        u16_t data_off = (u16_t)(ip_hlen + sizeof(struct icmp_echo_hdr));
-        if (p->tot_len < (u16_t)(data_off + ctx->payload_len)) {
-            return 0;
-        }
         uint8_t rx_payload[128];
+        if (p->tot_len < (u16_t)(data_off + ctx->payload_len)) return 0;
         pbuf_copy_partial(p, rx_payload, (u16_t)ctx->payload_len, data_off);
-        if (memcmp(rx_payload, ctx->payload, ctx->payload_len) != 0) {
-            return 0;
-        }
+        if (memcmp(rx_payload, ctx->payload, ctx->payload_len) != 0) return 0;
     }
 
     ctx->got_reply = 1;
@@ -328,20 +236,16 @@ static u8_t ping_recv_cb(void *arg, struct raw_pcb *pcb, struct pbuf *p,
     return 1;
 }
 
-static int ping_send_once(struct raw_pcb *pcb, const ip_addr_t *dst_addr,
-                          uint16_t ident, uint16_t seq,
-                          const uint8_t *payload, size_t payload_len)
+static void ping_send_once(struct raw_pcb *pcb, const ip_addr_t *dst,
+                           uint16_t ident, uint16_t seq,
+                           const uint8_t *payload, size_t payload_len)
 {
-    size_t ping_size = sizeof(struct icmp_echo_hdr) + payload_len;
-    struct pbuf *p = pbuf_alloc(PBUF_IP, (u16_t)ping_size, PBUF_RAM);
-    if (!p) {
-        return -1;
+    size_t sz = sizeof(struct icmp_echo_hdr) + payload_len;
+    struct pbuf *p = pbuf_alloc(PBUF_IP, (u16_t)sz, PBUF_RAM);
+    if (!p || p->len < sz) {
+        if (p) pbuf_free(p);
+        return;
     }
-    if (p->len < ping_size) {
-        pbuf_free(p);
-        return -2;
-    }
-
     struct icmp_echo_hdr *iecho = (struct icmp_echo_hdr *)p->payload;
     ICMPH_TYPE_SET(iecho, ICMP_ECHO);
     ICMPH_CODE_SET(iecho, 0);
@@ -349,13 +253,11 @@ static int ping_send_once(struct raw_pcb *pcb, const ip_addr_t *dst_addr,
     iecho->id = lwip_htons(ident);
     iecho->seqno = lwip_htons(seq);
     if (payload_len > 0) {
-        memcpy((uint8_t *)p->payload + sizeof(struct icmp_echo_hdr), payload, payload_len);
+        memcpy((uint8_t *)p->payload + sizeof(*iecho), payload, payload_len);
     }
-    iecho->chksum = inet_chksum(iecho, (u16_t)ping_size);
-
-    err_t rc = raw_sendto(pcb, p, dst_addr);
+    iecho->chksum = inet_chksum(iecho, (u16_t)sz);
+    (void)raw_sendto(pcb, p, dst);
     pbuf_free(p);
-    return (rc == ERR_OK) ? 0 : -3;
 }
 
 int udrv_lwip_icmp_ping(struct udrv_lwip *st, uint32_t dst_ip_host,
@@ -363,27 +265,16 @@ int udrv_lwip_icmp_ping(struct udrv_lwip *st, uint32_t dst_ip_host,
                         const uint8_t *payload, size_t payload_len,
                         uint64_t timeout_ms)
 {
-    if (!st || payload_len > 128u) {
-        return -1;
-    }
-
+    if (!st || payload_len > 128u) return -1;
     struct raw_pcb *pcb = raw_new(IP_PROTO_ICMP);
-    if (!pcb) {
-        return -2;
-    }
+    if (!pcb) return -2;
 
-    struct ping_ctx ctx;
-    ctx.ident = ident;
-    ctx.seq = seq;
-    ctx.payload = payload;
-    ctx.payload_len = payload_len;
-    ctx.got_reply = 0;
-
+    struct ping_ctx ctx = { ident, seq, payload, payload_len, 0 };
     raw_recv(pcb, ping_recv_cb, &ctx);
     raw_bind(pcb, IP_ADDR_ANY);
 
-    ip_addr_t dst_addr;
-    host_u32_to_ip_addr(dst_ip_host, &dst_addr);
+    ip_addr_t dst;
+    u32_to_ip_addr(dst_ip_host, &dst);
 
     uint64_t start = udrv_net_now_ms(st->dev);
     uint64_t deadline = start + timeout_ms;
@@ -392,43 +283,45 @@ int udrv_lwip_icmp_ping(struct udrv_lwip *st, uint32_t dst_ip_host,
     while (udrv_net_now_ms(st->dev) < deadline) {
         uint64_t now = udrv_net_now_ms(st->dev);
         if (now >= next_tx) {
-            (void)ping_send_once(pcb, &dst_addr, ident, seq, payload, payload_len);
+            ping_send_once(pcb, &dst, ident, seq, payload, payload_len);
             next_tx = now + 800ULL;
         }
-
-        int rx = udrv_lwip_poll(st);
+        lwip_poll_step(st);
         if (ctx.got_reply) {
             raw_remove(pcb);
             return 0;
         }
-        if (rx == 0) {
-            st->bs->Stall(1000);
-        }
     }
-
     raw_remove(pcb);
     return -3;
 }
 
-/* ---- TCP/HTTP GET (lwIP tcp_pcb) ---- */
+/* ---- TCP/HTTP GET ---- */
 
 struct http_ctx {
     struct tcp_pcb *pcb;
-    const char     *host_hdr;
-    const char     *path;
+    const char     *host_hdr, *path;
     uint8_t        *out_buf;
-    size_t          out_cap;
-    size_t          out_len;
-    int             has_expected_len;
-    size_t          expected_total;
-    int             done;
-    int             failed;
-    err_t           err;
+    size_t          out_cap, out_len, expected_total;
+    int             has_expected_len, done, failed;
 };
 
-static char ascii_lower(char c)
+static size_t find_hdr_end(const uint8_t *buf, size_t len)
 {
-    return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+    for (size_t i = 0; i + 4u <= len; ++i) {
+        if (memcmp(buf + i, "\r\n\r\n", 4) == 0) return i + 4u;
+    }
+    return 0;
+}
+
+static int prefix_ieq(const uint8_t *s, const char *key, size_t n)
+{
+    for (size_t i = 0; i < n; ++i) {
+        char c = (char)s[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
+        if (c != key[i]) return 0;
+    }
+    return 1;
 }
 
 static int http_parse_content_length(const uint8_t *buf, size_t len,
@@ -436,78 +329,58 @@ static int http_parse_content_length(const uint8_t *buf, size_t len,
 {
     static const char key[] = "content-length:";
     const size_t key_len = sizeof(key) - 1u;
+    size_t hdr_end = find_hdr_end(buf, len);
+    if (hdr_end == 0) return 0;
 
-    size_t hdr_end = 0;
-    for (size_t i = 0; i + 4u <= len; ++i) {
-        if (buf[i] == '\r' && buf[i + 1] == '\n' &&
-            buf[i + 2] == '\r' && buf[i + 3] == '\n') {
-            hdr_end = i + 4u;
-            break;
-        }
-    }
-    if (hdr_end == 0) {
-        return 0;
-    }
-
-    size_t pos = 0;
-    while (pos < hdr_end) {
-        size_t line_end = pos;
-        while (line_end + 1u < hdr_end &&
-               !(buf[line_end] == '\r' && buf[line_end + 1] == '\n')) {
-            line_end++;
-        }
-        if (line_end - pos >= key_len) {
-            int match = 1;
-            for (size_t j = 0; j < key_len; ++j) {
-                if (ascii_lower((char)buf[pos + j]) != key[j]) {
-                    match = 0;
-                    break;
-                }
+    for (size_t pos = 0; pos < hdr_end; ) {
+        size_t end = pos;
+        while (end + 1u < hdr_end && !(buf[end] == '\r' && buf[end + 1] == '\n')) end++;
+        if (end - pos >= key_len && prefix_ieq(buf + pos, key, key_len)) {
+            size_t p = pos + key_len, val = 0;
+            while (p < end && (buf[p] == ' ' || buf[p] == '\t')) p++;
+            size_t digits = 0;
+            while (p < end && buf[p] >= '0' && buf[p] <= '9') {
+                val = val * 10u + (size_t)(buf[p++] - '0');
+                digits++;
             }
-            if (match) {
-                size_t p = pos + key_len;
-                while (p < line_end && (buf[p] == ' ' || buf[p] == '\t')) {
-                    p++;
-                }
-                size_t val = 0;
-                int digits = 0;
-                while (p < line_end && buf[p] >= '0' && buf[p] <= '9') {
-                    val = val * 10u + (size_t)(buf[p] - '0');
-                    digits = 1;
-                    p++;
-                }
-                if (digits) {
-                    *out_hdr_end = hdr_end;
-                    *out_clen = val;
-                    return 1;
-                }
+            if (digits) {
+                *out_hdr_end = hdr_end;
+                *out_clen = val;
+                return 1;
             }
         }
-        pos = line_end + 2u;
+        pos = end + 2u;
     }
     return 0;
 }
 
+static void http_detach_pcb(struct http_ctx *ctx, struct tcp_pcb *tpcb, int do_abort)
+{
+    tcp_arg(tpcb, NULL);
+    tcp_recv(tpcb, NULL);
+    tcp_err(tpcb, NULL);
+    ctx->pcb = NULL;
+    if (do_abort) {
+        tcp_abort(tpcb);
+    } else {
+        (void)tcp_close(tpcb);
+    }
+}
+
 static size_t append_str(char *dst, size_t cap, size_t pos, const char *s)
 {
-    while (*s != '\0' && pos < cap) {
-        dst[pos++] = *s++;
-    }
+    while (*s && pos < cap) dst[pos++] = *s++;
     return pos;
 }
 
 static err_t http_connected_cb(void *arg, struct tcp_pcb *tpcb, err_t err)
 {
     struct http_ctx *ctx = (struct http_ctx *)arg;
-    if (!ctx) {
-        return ERR_OK;
-    }
+    if (!ctx) return ERR_OK;
     if (err != ERR_OK) {
         ctx->failed = 1;
-        ctx->err = err;
         return err;
     }
-
     char req[512];
     size_t n = 0;
     n = append_str(req, sizeof(req), n, "GET ");
@@ -519,7 +392,6 @@ static err_t http_connected_cb(void *arg, struct tcp_pcb *tpcb, err_t err)
     err_t wrc = tcp_write(tpcb, req, (u16_t)n, TCP_WRITE_FLAG_COPY);
     if (wrc != ERR_OK) {
         ctx->failed = 1;
-        ctx->err = wrc;
         return wrc;
     }
     (void)tcp_output(tpcb);
@@ -529,43 +401,24 @@ static err_t http_connected_cb(void *arg, struct tcp_pcb *tpcb, err_t err)
 static err_t http_recv_cb(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t err)
 {
     struct http_ctx *ctx = (struct http_ctx *)arg;
-    if (!ctx) {
-        if (p) {
-            pbuf_free(p);
-        }
-        return ERR_OK;
-    }
-
-    if (err != ERR_OK) {
-        if (p) {
-            pbuf_free(p);
-        }
-        ctx->failed = 1;
-        ctx->err = err;
+    if (!ctx || err != ERR_OK) {
+        if (p) pbuf_free(p);
+        if (ctx) ctx->failed = 1;
         return err;
     }
-
-    if (p == NULL) {
-        /* Remote peer closed connection (FIN received) */
+    if (!p) {
         ctx->done = 1;
-        tcp_arg(tpcb, NULL);
-        tcp_recv(tpcb, NULL);
-        tcp_err(tpcb, NULL);
-        ctx->pcb = NULL;
-        (void)tcp_close(tpcb);
+        http_detach_pcb(ctx, tpcb, 0);
         return ERR_OK;
     }
 
     u16_t tot = p->tot_len;
-    if (ctx->out_len < ctx->out_cap) {
-        size_t avail = ctx->out_cap - ctx->out_len;
-        u16_t copy_n = (tot > avail) ? (u16_t)avail : tot;
-        if (copy_n > 0) {
-            pbuf_copy_partial(p, ctx->out_buf + ctx->out_len, copy_n, 0);
-            ctx->out_len += copy_n;
-        }
+    size_t avail = ctx->out_cap - ctx->out_len;
+    u16_t copy_n = tot > avail ? (u16_t)avail : tot;
+    if (copy_n > 0) {
+        pbuf_copy_partial(p, ctx->out_buf + ctx->out_len, copy_n, 0);
+        ctx->out_len += copy_n;
     }
-
     tcp_recved(tpcb, tot);
     pbuf_free(p);
 
@@ -576,32 +429,20 @@ static err_t http_recv_cb(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t
             ctx->expected_total = hdr_end + clen;
         }
     }
-
     if (ctx->has_expected_len && ctx->out_len >= ctx->expected_total) {
-        /* Full Content-Length body received: close connection gracefully */
         ctx->done = 1;
-        tcp_arg(tpcb, NULL);
-        tcp_recv(tpcb, NULL);
-        tcp_err(tpcb, NULL);
-        ctx->pcb = NULL;
-        (void)tcp_close(tpcb);
+        http_detach_pcb(ctx, tpcb, 0);
     }
-
     return ERR_OK;
 }
 
 static void http_err_cb(void *arg, err_t err)
 {
+    (void)err;
     struct http_ctx *ctx = (struct http_ctx *)arg;
-    if (!ctx) {
-        return;
-    }
-    /* lwIP has already freed the PCB before invoking tcp_err callback */
+    if (!ctx) return;
     ctx->pcb = NULL;
-    ctx->err = err;
-    if (!ctx->done) {
-        ctx->failed = 1;
-    }
+    if (!ctx->done) ctx->failed = 1;
 }
 
 int udrv_lwip_http_get(struct udrv_lwip *st,
@@ -610,15 +451,11 @@ int udrv_lwip_http_get(struct udrv_lwip *st,
                        uint8_t *out_buf, size_t out_cap, size_t *out_len,
                        uint64_t timeout_ms)
 {
-    if (!st || !host_hdr || !path || !out_buf || !out_len) {
-        return -1;
-    }
+    if (!st || !host_hdr || !path || !out_buf || !out_len) return -1;
     *out_len = 0;
 
     struct tcp_pcb *pcb = tcp_new_ip_type(IPADDR_TYPE_V4);
-    if (!pcb) {
-        return -2;
-    }
+    if (!pcb) return -2;
 
     struct http_ctx ctx;
     memset(&ctx, 0, sizeof(ctx));
@@ -632,65 +469,33 @@ int udrv_lwip_http_get(struct udrv_lwip *st,
     tcp_err(pcb, http_err_cb);
     tcp_recv(pcb, http_recv_cb);
 
-    ip_addr_t dst_addr;
-    host_u32_to_ip_addr(dst_ip_host, &dst_addr);
-
-    err_t crc = tcp_connect(pcb, &dst_addr, dst_port, http_connected_cb);
-    if (crc != ERR_OK) {
-        tcp_arg(pcb, NULL);
-        tcp_err(pcb, NULL);
-        tcp_recv(pcb, NULL);
-        tcp_abort(pcb);
+    ip_addr_t dst;
+    u32_to_ip_addr(dst_ip_host, &dst);
+    if (tcp_connect(pcb, &dst, dst_port, http_connected_cb) != ERR_OK) {
+        http_detach_pcb(&ctx, pcb, 1);
         return -3;
     }
 
     uint64_t deadline = udrv_net_now_ms(st->dev) + timeout_ms;
-    while (udrv_net_now_ms(st->dev) < deadline) {
-        int rx = udrv_lwip_poll(st);
-        if (ctx.done) {
-            /* Flush final FIN/ACK briefly */
-            uint64_t flush_end = udrv_net_now_ms(st->dev) + 30ULL;
-            while (udrv_net_now_ms(st->dev) < flush_end) {
-                if (udrv_lwip_poll(st) == 0) {
-                    st->bs->Stall(1000);
-                }
-            }
-            *out_len = ctx.out_len;
-            return 0;
-        }
-        if (ctx.failed) {
-            break;
-        }
-        if (rx == 0) {
-            st->bs->Stall(1000);
-        }
+    while (udrv_net_now_ms(st->dev) < deadline && !ctx.done && !ctx.failed) {
+        lwip_poll_step(st);
     }
 
-    if (ctx.pcb) {
-        tcp_arg(ctx.pcb, NULL);
-        tcp_err(ctx.pcb, NULL);
-        tcp_recv(ctx.pcb, NULL);
-        tcp_abort(ctx.pcb);
-        ctx.pcb = NULL;
+    if (ctx.done) {
+        uint64_t flush_end = udrv_net_now_ms(st->dev) + 30ULL;
+        while (udrv_net_now_ms(st->dev) < flush_end) lwip_poll_step(st);
+        *out_len = ctx.out_len;
+        return 0;
     }
+    if (ctx.pcb) http_detach_pcb(&ctx, ctx.pcb, 1);
     *out_len = ctx.out_len;
     return ctx.failed ? -4 : -5;
 }
 
-const uint8_t *udrv_lwip_http_find_body(const uint8_t *resp, size_t resp_len,
-                                        size_t *body_len)
+const uint8_t *udrv_lwip_http_find_body(const uint8_t *resp, size_t resp_len, size_t *body_len)
 {
-    if (!resp || resp_len < 4u) {
-        return NULL;
-    }
-    for (size_t i = 0; i + 4u <= resp_len; ++i) {
-        if (resp[i] == '\r' && resp[i + 1] == '\n' &&
-            resp[i + 2] == '\r' && resp[i + 3] == '\n') {
-            if (body_len) {
-                *body_len = resp_len - (i + 4u);
-            }
-            return resp + i + 4u;
-        }
-    }
-    return NULL;
+    size_t hdr_end = resp ? find_hdr_end(resp, resp_len) : 0;
+    if (hdr_end == 0) return NULL;
+    if (body_len) *body_len = resp_len - hdr_end;
+    return resp + hdr_end;
 }

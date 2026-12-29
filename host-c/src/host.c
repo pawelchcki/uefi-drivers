@@ -6,9 +6,6 @@
 #include "uefi_drivers.h"
 #include "elf_internal.h"
 
-extern void *memcpy(void *dst, const void *src, size_t n);
-extern void *memset(void *dst, int c, size_t n);
-
 #define UDRV_RX_RING_CAP  256u
 #define UDRV_RX_MAX_FRAME 4096u
 

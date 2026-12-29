@@ -3,8 +3,6 @@
  */
 #include "uefi_drivers.h"
 
-extern void *memset(void *dst, int c, size_t n);
-
 static const EFI_GUID g_pci_io_guid = EFI_PCI_IO_PROTOCOL_GUID;
 static const EFI_GUID g_snp_guid    = EFI_SIMPLE_NETWORK_PROTOCOL_GUID;
 

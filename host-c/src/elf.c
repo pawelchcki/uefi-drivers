@@ -3,9 +3,6 @@
  */
 #include "elf_internal.h"
 
-extern void *memcpy(void *dst, const void *src, size_t n);
-extern void *memset(void *dst, int c, size_t n);
-
 #define UDRV_PAGE_SIZE 4096ULL
 #define PT_LOAD        1u
 #define PT_DYNAMIC     2u
