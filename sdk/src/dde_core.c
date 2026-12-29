@@ -7,11 +7,15 @@
  * -------------------------------------------------------------------------- */
 static const struct dde_host_ops *g_ops = NULL;
 
-dde_initcall_t __dde_registered_init = NULL;
-dde_exitcall_t __dde_registered_exit = NULL;
+static const dde_initcall_t __dde_init_sentinel
+    __attribute__((used, section("dde_initcalls"), aligned(8))) = NULL;
+static const dde_exitcall_t __dde_exit_sentinel
+    __attribute__((used, section("dde_exitcalls"), aligned(8))) = NULL;
 
-extern dde_initcall_t __dde_init_ptr;
-extern dde_exitcall_t __dde_exit_ptr;
+extern const dde_initcall_t __start_dde_initcalls[] __attribute__((visibility("hidden")));
+extern const dde_initcall_t __stop_dde_initcalls[]  __attribute__((visibility("hidden")));
+extern const dde_exitcall_t __start_dde_exitcalls[] __attribute__((visibility("hidden")));
+extern const dde_exitcall_t __stop_dde_exitcalls[]  __attribute__((visibility("hidden")));
 
 #define MAX_PCI_DRIVERS 8
 #define MAX_IRQ_SLOTS   8
@@ -46,6 +50,7 @@ struct dde_irq_slot {
     bool          used;
     unsigned int  irq;
     irq_handler_t handler;
+    irq_handler_t thread_fn;
     void         *dev_id;
     bool          disabled;
 };
@@ -931,19 +936,25 @@ int pcie_capability_write_word(struct pci_dev *dev, int pos, u16 val) {
 /* --------------------------------------------------------------------------
  * Polled IRQ management
  * -------------------------------------------------------------------------- */
-int request_irq(unsigned int irq, irq_handler_t handler, unsigned long flags, const char *name, void *dev) {
+int request_threaded_irq(unsigned int irq, irq_handler_t handler, irq_handler_t thread_fn,
+                         unsigned long flags, const char *name, void *dev) {
     (void)flags; (void)name;
     for (int i = 0; i < MAX_IRQ_SLOTS; i++) {
         if (!g_irqs[i].used) {
             g_irqs[i].used = true;
             g_irqs[i].irq = irq;
             g_irqs[i].handler = handler;
+            g_irqs[i].thread_fn = thread_fn;
             g_irqs[i].dev_id = dev;
             g_irqs[i].disabled = false;
             return 0;
         }
     }
     return -ENOMEM;
+}
+
+int request_irq(unsigned int irq, irq_handler_t handler, unsigned long flags, const char *name, void *dev) {
+    return request_threaded_irq(irq, handler, NULL, flags, name, dev);
 }
 
 void free_irq(unsigned int irq, void *dev_id) {
@@ -970,7 +981,23 @@ void enable_irq(unsigned int irq) {
 void tasklet_init(struct tasklet_struct *t, void (*func)(unsigned long), unsigned long data) {
     if (!t) return;
     t->func = func;
+    t->callback = NULL;
     t->data = data;
+    t->use_callback = false;
+    t->scheduled = false;
+    t->enabled = true;
+    for (int i = 0; i < g_num_tasklets; i++) {
+        if (g_tasklets[i] == t) return;
+    }
+    if (g_num_tasklets < MAX_TASKLETS) g_tasklets[g_num_tasklets++] = t;
+}
+
+void tasklet_setup(struct tasklet_struct *t, void (*callback)(struct tasklet_struct *t)) {
+    if (!t) return;
+    t->func = NULL;
+    t->callback = callback;
+    t->data = 0;
+    t->use_callback = true;
     t->scheduled = false;
     t->enabled = true;
     for (int i = 0; i < g_num_tasklets; i++) {
@@ -1040,6 +1067,15 @@ void __skb_queue_tail(struct sk_buff_head *list, struct sk_buff *newsk) {
     list->qlen++;
 }
 
+void __skb_queue_head(struct sk_buff_head *list, struct sk_buff *newsk) {
+    struct sk_buff *next = list->next;
+    newsk->next = next;
+    newsk->prev = (struct sk_buff *)list;
+    next->prev = newsk;
+    list->next = newsk;
+    list->qlen++;
+}
+
 void skb_queue_tail(struct sk_buff_head *list, struct sk_buff *newsk) {
     __skb_queue_tail(list, newsk);
 }
@@ -1056,6 +1092,16 @@ struct sk_buff *__skb_dequeue(struct sk_buff_head *list) {
 
 struct sk_buff *skb_dequeue(struct sk_buff_head *list) {
     return __skb_dequeue(list);
+}
+
+struct sk_buff *skb_dequeue_tail(struct sk_buff_head *list) {
+    if (list->qlen == 0) return NULL;
+    struct sk_buff *skb = list->prev;
+    list->prev = skb->prev;
+    skb->prev->next = (struct sk_buff *)list;
+    skb->next = skb->prev = NULL;
+    list->qlen--;
+    return skb;
 }
 
 void skb_queue_purge(struct sk_buff_head *list) {
@@ -1168,6 +1214,50 @@ __wsum csum_partial(const void *buff, int len, __wsum wsum) {
     return (__wsum)sum;
 }
 
+void sort(void *base, size_t num, size_t size,
+          int (*cmp_func)(const void *, const void *),
+          void (*swap_func)(void *, void *, int size)) {
+    u8 *b = (u8 *)base;
+    if (!b || num < 2 || size == 0 || !cmp_func) return;
+    for (size_t i = 1; i < num; i++) {
+        for (size_t j = i; j > 0; j--) {
+            u8 *p1 = b + (j - 1) * size;
+            u8 *p2 = b + j * size;
+            if (cmp_func(p1, p2) <= 0) break;
+            if (swap_func) {
+                swap_func(p1, p2, (int)size);
+            } else {
+                for (size_t k = 0; k < size; k++) {
+                    u8 t = p1[k]; p1[k] = p2[k]; p2[k] = t;
+                }
+            }
+        }
+    }
+}
+
+void *bsearch(const void *key, const void *base, size_t num, size_t size,
+              int (*cmp)(const void *key, const void *elt)) {
+    const u8 *b = (const u8 *)base;
+    size_t lo = 0, hi = num;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        int r = cmp(key, b + mid * size);
+        if (r == 0) return (void *)(b + mid * size);
+        if (r < 0) hi = mid;
+        else lo = mid + 1;
+    }
+    return NULL;
+}
+
+u32 crc32_le(u32 crc, unsigned char const *p, size_t len) {
+    while (len--) {
+        crc ^= *p++;
+        for (int i = 0; i < 8; i++)
+            crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320u : 0u);
+    }
+    return crc;
+}
+
 u32 ether_crc_le(int length, unsigned char *data) {
     u32 crc = 0xffffffffu;
     while (--length >= 0) {
@@ -1208,7 +1298,10 @@ bool napi_schedule_prep(struct napi_struct *n) {
     return true;
 }
 void __napi_schedule(struct napi_struct *n) { if (n && n->enabled) n->scheduled = true; }
-void napi_schedule(struct napi_struct *n)   { if (napi_schedule_prep(n)) __napi_schedule(n); }
+bool napi_schedule(struct napi_struct *n) {
+    if (napi_schedule_prep(n)) { __napi_schedule(n); return true; }
+    return false;
+}
 bool napi_complete_done(struct napi_struct *n, int work_done) {
     (void)work_done;
     if (n) n->scheduled = false;
@@ -1316,19 +1409,27 @@ static int32_t dde_poll_impl(void) {
     /* 2. Run queued work items */
     flush_scheduled_work();
 
-    /* 3. Poll registered IRQ handlers */
+    /* 3. Poll registered IRQ handlers (and wake threaded IRQ bottom-halves) */
     for (int i = 0; i < MAX_IRQ_SLOTS; i++) {
-        if (g_irqs[i].used && !g_irqs[i].disabled && g_irqs[i].handler) {
-            g_irqs[i].handler((int)g_irqs[i].irq, g_irqs[i].dev_id);
+        if (g_irqs[i].used && !g_irqs[i].disabled) {
+            if (g_irqs[i].handler) {
+                irqreturn_t r = g_irqs[i].handler((int)g_irqs[i].irq, g_irqs[i].dev_id);
+                if (r == IRQ_WAKE_THREAD && g_irqs[i].thread_fn) {
+                    g_irqs[i].thread_fn((int)g_irqs[i].irq, g_irqs[i].dev_id);
+                }
+            } else if (g_irqs[i].thread_fn) {
+                g_irqs[i].thread_fn((int)g_irqs[i].irq, g_irqs[i].dev_id);
+            }
         }
     }
 
-    /* 3b. Run scheduled tasklets (used by mt792x_irq_tasklet) */
+    /* 3b. Run scheduled tasklets (used by mt792x_irq_tasklet, etc.) */
     for (int i = 0; i < g_num_tasklets; i++) {
         struct tasklet_struct *t = g_tasklets[i];
-        if (t && t->enabled && t->scheduled && t->func) {
+        if (t && t->enabled && t->scheduled) {
             t->scheduled = false;
-            t->func(t->data);
+            if (t->use_callback && t->callback) t->callback(t);
+            else if (t->func) t->func(t->data);
         }
     }
 
@@ -1503,7 +1604,9 @@ static void dde_shutdown_impl(void) {
         g_active_drv->remove(&g_active_pdev);
         g_probed = false;
     }
-    if (__dde_exit_ptr) __dde_exit_ptr();
+    for (const dde_exitcall_t *fn = __start_dde_exitcalls; fn < __stop_dde_exitcalls; fn++) {
+        if (*fn) (*fn)();
+    }
     g_active_drv = NULL;
     g_active_netdev = NULL;
 }
@@ -1525,14 +1628,15 @@ int32_t dde_module_entry(const struct dde_host_ops *ops, struct dde_driver_api *
     memset(g_irqs, 0, sizeof(g_irqs));
 
     int rc = 0;
-    if (__dde_init_ptr) {
-        rc = __dde_init_ptr();
-    } else if (__dde_registered_init) {
-        rc = __dde_registered_init();
-    } else {
-        return -ENOENT;
+    int ran = 0;
+    for (const dde_initcall_t *fn = __start_dde_initcalls; fn < __stop_dde_initcalls; fn++) {
+        if (*fn) {
+            ran++;
+            rc = (*fn)();
+            if (rc != 0) return rc;
+        }
     }
-    if (rc != 0) return rc;
+    if (ran == 0) return -ENOENT;
 
     api->abi_version = UEFI_DRIVERS_ABI_VERSION;
     api->driver_count = (uint32_t)g_num_pci_drivers;

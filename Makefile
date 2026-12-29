@@ -9,18 +9,27 @@
 LINUX_SRC ?=
 ACCEL     ?= kvm
 
-.PHONY: all drivers uefi-examples test-wpa2 test-qemu clean
+.PHONY: all drivers drivers-all uefi-examples test-wpa2 test-qemu test-wifi-load clean
 
 all: test-wpa2 uefi-examples
 
 drivers:
 	$(MAKE) -C sdk LINUX_SRC="$(LINUX_SRC)" all
 
+drivers-all:
+	python3 scripts/build_drivers.py --linux-src "$(LINUX_SRC)" --out sdk/build --all
+
 test-wpa2:
 	$(MAKE) -C sdk test-wpa2
 
 uefi-examples:
 	cargo build --release --target x86_64-unknown-uefi --workspace
+
+test-wifi-load: drivers-all uefi-examples
+	QEMU_ACCEL=$(ACCEL) python3 tests/qemu/test_wifi_load.py \
+		target/x86_64-unknown-uefi/release/mt7921e-load-demo.efi \
+		--manifest sdk/drivers.json \
+		--build-dir sdk/build
 
 test-qemu: drivers uefi-examples
 	QEMU_ACCEL=$(ACCEL) python3 tests/qemu/test_mt7921e_load.py \

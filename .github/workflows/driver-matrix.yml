@@ -1,0 +1,107 @@
+name: Driver Matrix
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  driver-matrix:
+    runs-on: ubuntu-24.04
+    env:
+      LINUX_VERSION: "6.18.39"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain & QEMU/OVMF
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc clang lld binutils make qemu-system-x86 ovmf curl xz-utils python3
+
+      - name: Install Rust UEFI target
+        run: rustup target add x86_64-unknown-uefi
+
+      - name: Run C WPA2/AES-CCMP unit test vectors
+        run: make test-wpa2
+
+      - name: Build Rust UEFI host & demo binaries
+        run: |
+          cargo check --target x86_64-unknown-uefi -p uefi-drivers
+          cargo check --target x86_64-unknown-uefi -p uefi-drivers --no-default-features
+          cargo build --release --target x86_64-unknown-uefi --workspace
+
+      - name: Cache upstream Linux ${{ env.LINUX_VERSION }} source
+        uses: actions/cache@v4
+        id: linux-cache
+        with:
+          path: /tmp/linux-${{ env.LINUX_VERSION }}
+          key: linux-src-${{ env.LINUX_VERSION }}
+
+      - name: Download upstream Linux ${{ env.LINUX_VERSION }} tarball (cache miss)
+        if: steps.linux-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${LINUX_VERSION}.tar.xz" \
+            | tar -xJ -C /tmp
+
+      - name: Build all drivers with GCC & audit 100% pure R_X86_64_RELATIVE
+        run: |
+          python3 scripts/build_drivers.py \
+            --linux-src /tmp/linux-${LINUX_VERSION} \
+            --out sdk/build-gcc \
+            --cc gcc \
+            --all \
+            --scan-linux-tree \
+            --report sdk/build-gcc/matrix-gcc.md
+
+      - name: Build all drivers with Clang & audit 100% pure R_X86_64_RELATIVE
+        run: |
+          python3 scripts/build_drivers.py \
+            --linux-src /tmp/linux-${LINUX_VERSION} \
+            --out sdk/build-clang \
+            --cc clang \
+            --all \
+            --report sdk/build-clang/matrix-clang.md
+
+      - name: Run QEMU OVMF end-to-end tests (Ethernet e1000 & WPA2-PSK sim80211)
+        run: |
+          QEMU_ACCEL=tcg python3 tests/qemu/test_e1000.py \
+            target/x86_64-unknown-uefi/release/e1000-demo.efi \
+            sdk/build-gcc/e1000.udrv
+          QEMU_ACCEL=tcg python3 tests/qemu/test_wifi_wpa2.py \
+            target/x86_64-unknown-uefi/release/wifi-wpa2-demo.efi \
+            sdk/build-gcc/sim80211.udrv
+
+      - name: Load-test every compiled Wi-Fi .udrv in QEMU OVMF
+        run: |
+          QEMU_ACCEL=tcg python3 tests/qemu/test_wifi_load.py \
+            target/x86_64-unknown-uefi/release/mt7921e-load-demo.efi \
+            --manifest sdk/drivers.json \
+            --build-dir sdk/build-gcc \
+            --jobs 2 \
+            --report sdk/build-gcc/qemu-wifi-load.md
+
+      - name: Publish Driver Compatibility Matrix to Job Summary
+        if: always()
+        run: |
+          {
+            cat sdk/build-gcc/matrix-gcc.md || true
+            echo ""
+            cat sdk/build-clang/matrix-clang.md || true
+            echo ""
+            cat sdk/build-gcc/qemu-wifi-load.md || true
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload built .udrv driver artifacts (GCC)
+        uses: actions/upload-artifact@v4
+        with:
+          name: uefi-drivers-udrv-gcc
+          path: sdk/build-gcc/*.udrv
+          if-no-files-found: error
+
+      - name: Upload built .udrv driver artifacts (Clang)
+        uses: actions/upload-artifact@v4
+        with:
+          name: uefi-drivers-udrv-clang
+          path: sdk/build-clang/*.udrv
+          if-no-files-found: error
