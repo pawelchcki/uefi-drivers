@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    env:
+      LINUX_VERSION: "6.18.39"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain & QEMU/OVMF
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc clang lld binutils make qemu-system-x86 ovmf curl xz-utils
+
+      - name: Install Rust UEFI target
+        run: rustup target add x86_64-unknown-uefi
+
+      - name: Run C WPA2/AES-CCMP unit test vectors
+        run: make test-wpa2
+
+      - name: Check Rust crate with and without smoltcp
+        run: |
+          cargo check --target x86_64-unknown-uefi -p uefi-drivers
+          cargo check --target x86_64-unknown-uefi -p uefi-drivers --no-default-features
+          cargo build --release --target x86_64-unknown-uefi --workspace
+
+      - name: Fetch upstream Linux kernel source
+        uses: actions/cache@v4
+        id: linux-cache
+        with:
+          path: /tmp/linux-${{ env.LINUX_VERSION }}
+          key: linux-src-${{ env.LINUX_VERSION }}
+
+      - name: Download Linux tarball (cache miss)
+        if: steps.linux-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${LINUX_VERSION}.tar.xz" \
+            | tar -xJ -C /tmp
+
+      - name: Build .udrv modules with GCC and audit R_X86_64_RELATIVE purity
+        run: make -C sdk CC=gcc LINUX_SRC=/tmp/linux-${LINUX_VERSION} clean all
+
+      - name: Build .udrv modules with Clang and audit R_X86_64_RELATIVE purity
+        run: make -C sdk CC=clang LINUX_SRC=/tmp/linux-${LINUX_VERSION} clean all
+
+      - name: Run QEMU OVMF end-to-end tests (e1000, WPA2-PSK Wi-Fi, mt7921e load)
+        run: |
+          QEMU_ACCEL=tcg python3 tests/qemu/test_mt7921e_load.py \
+            target/x86_64-unknown-uefi/release/mt7921e-load-demo.efi \
+            sdk/build/mt7921e.udrv
+          QEMU_ACCEL=tcg python3 tests/qemu/test_e1000.py \
+            target/x86_64-unknown-uefi/release/e1000-demo.efi \
+            sdk/build/e1000.udrv
+          QEMU_ACCEL=tcg python3 tests/qemu/test_wifi_wpa2.py \
+            target/x86_64-unknown-uefi/release/wifi-wpa2-demo.efi \
+            sdk/build/sim80211.udrv

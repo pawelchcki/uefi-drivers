@@ -1,0 +1,9 @@
+/target/
+/sdk/build/
+**/*.rs.bk
+*.udrv
+*.efi
+*.log
+__pycache__/
+*.pyc
+.DS_Store

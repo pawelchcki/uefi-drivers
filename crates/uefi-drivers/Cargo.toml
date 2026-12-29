@@ -1,0 +1,20 @@
+[package]
+name = "uefi-drivers"
+description = "Load and run unmodified Linux PCI/Wi-Fi drivers inside UEFI via a pure R_X86_64_RELATIVE ELF64 PIE shim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords = ["uefi", "drivers", "linux", "wifi", "no-std"]
+categories = ["no-std", "os", "network-programming", "hardware-support"]
+readme = "../../README.md"
+
+[features]
+default = ["smoltcp"]
+smoltcp = ["dep:smoltcp"]
+
+[dependencies]
+uefi = { version = "0.41", default-features = false, features = ["alloc"] }
+smoltcp = { version = "0.13", optional = true, default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-raw"] }

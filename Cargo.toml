@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/uefi-drivers",
+    "examples/e1000-demo",
+    "examples/wifi-wpa2-demo",
+    "examples/mt7921e-load-demo",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/pawelchcki/uefi-drivers"
+homepage = "https://github.com/pawelchcki/uefi-drivers"
+authors = ["Paweł Chojnacki <pawelchcki@gmail.com>"]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"

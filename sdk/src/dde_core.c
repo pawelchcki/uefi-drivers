@@ -1,0 +1,1551 @@
+#include "dde_host.h"
+#include "dde_linux_compat.h"
+#include "dde_mac80211.h"
+
+/* --------------------------------------------------------------------------
+ * Global DDE runtime state (single-threaded UEFI Boot Services environment)
+ * -------------------------------------------------------------------------- */
+static const struct dde_host_ops *g_ops = NULL;
+
+dde_initcall_t __dde_registered_init = NULL;
+dde_exitcall_t __dde_registered_exit = NULL;
+
+extern dde_initcall_t __dde_init_ptr;
+extern dde_exitcall_t __dde_exit_ptr;
+
+#define MAX_PCI_DRIVERS 8
+#define MAX_IRQ_SLOTS   8
+#define MAX_TIMERS      32
+#define MAX_WORKS       64
+#define MAX_NAPIS       8
+#define MAX_TASKLETS    16
+#define MAX_KTHREADS    8
+#define MAX_TRACKED_PAGES 4096
+
+volatile unsigned long jiffies = 0;
+
+extern void dde_fiber_switch(void **from_sp, void *to_sp);
+extern void dde_fiber_trampoline(void);
+
+static struct task_struct *g_kthreads[MAX_KTHREADS];
+static int g_num_kthreads = 0;
+static void *g_main_sp = NULL;
+static struct task_struct *g_current_kthread = NULL;
+
+static struct page *g_tracked_pages[MAX_TRACKED_PAGES];
+static int g_num_tracked_pages = 0;
+
+static struct tasklet_struct *g_tasklets[MAX_TASKLETS];
+static int g_num_tasklets = 0;
+static void __iomem *g_pcim_iomap[6];
+
+static struct pci_driver *g_pci_drivers[MAX_PCI_DRIVERS];
+static int g_num_pci_drivers = 0;
+
+struct dde_irq_slot {
+    bool          used;
+    unsigned int  irq;
+    irq_handler_t handler;
+    void         *dev_id;
+    bool          disabled;
+};
+static struct dde_irq_slot g_irqs[MAX_IRQ_SLOTS];
+
+static struct timer_list *g_timers[MAX_TIMERS];
+static int g_num_timers = 0;
+
+static struct work_struct *g_works[MAX_WORKS];
+static int g_num_works = 0;
+
+static struct napi_struct *g_napis[MAX_NAPIS];
+static int g_num_napis = 0;
+
+static struct pci_dev    g_active_pdev;
+static struct pci_driver *g_active_drv = NULL;
+static struct net_device *g_active_netdev = NULL;
+static bool g_probed = false;
+static bool (*g_rx_interceptor)(const uint8_t *frame, size_t len) = NULL;
+
+/* Optional mac80211 + sim80211 weak defaults (overridden strongly when linked into Wi-Fi .rdrv).
+ * Defining weak defaults here keeps e1000.rdrv 100% free of R_X86_64_GLOB_DAT relocations. */
+__attribute__((weak)) bool    dde_is_wifi_module(void) { return false; }
+__attribute__((weak)) bool    dde_mac80211_has_hw(void) { return false; }
+__attribute__((weak)) int32_t dde_mac80211_open(void) { return -ENODEV; }
+__attribute__((weak)) void    dde_mac80211_close(void) {}
+__attribute__((weak)) int32_t dde_mac80211_get_mac(uint8_t out_mac[6]) { (void)out_mac; return -ENODEV; }
+__attribute__((weak)) int32_t dde_mac80211_link_up(void) { return 0; }
+__attribute__((weak)) int32_t dde_mac80211_tx_eth(const uint8_t *f, size_t l) { (void)f; (void)l; return -ENODEV; }
+__attribute__((weak)) int32_t dde_mac80211_scan(struct dde_wifi_bss *o, size_t m) { (void)o; (void)m; return -EOPNOTSUPP; }
+__attribute__((weak)) int32_t dde_mac80211_connect(const uint8_t *s, size_t sl, const uint8_t *p, size_t pl) {
+    (void)s; (void)sl; (void)p; (void)pl; return -EOPNOTSUPP;
+}
+__attribute__((weak)) int32_t dde_mac80211_disconnect(void) { return -EOPNOTSUPP; }
+__attribute__((weak)) int32_t dde_mac80211_status(struct dde_wifi_status *o) { (void)o; return -EOPNOTSUPP; }
+__attribute__((weak)) int     dde_post_probe_attach_sim80211(const u8 mac[6]) { (void)mac; return 0; }
+
+void dde_core_set_rx_interceptor(bool (*fn)(const uint8_t *frame, size_t len)) {
+    g_rx_interceptor = fn;
+}
+
+void dde_host_deliver_rx(const uint8_t *frame, size_t len) {
+    if (g_ops && g_ops->rx_packet && frame && len >= ETH_HLEN) {
+        g_ops->rx_packet(g_ops->ctx, frame, len);
+    }
+}
+
+static void dde_log_raw(uint32_t level, const char *s, size_t len) {
+    if (g_ops && g_ops->log && len > 0) {
+        g_ops->log(g_ops->ctx, level, s, len);
+    }
+}
+
+void dde_bug(const char *file, int line) {
+    printk("DDE BUG at %s:%d\n", file ? file : "?", line);
+}
+
+void dde_warn(const char *file, int line) {
+    printk("DDE WARN at %s:%d\n", file ? file : "?", line);
+}
+
+/* --------------------------------------------------------------------------
+ * Standard freestanding memory/string/formatting functions
+ * -------------------------------------------------------------------------- */
+void *memcpy(void *dst, const void *src, size_t n) {
+    u8 *d = (u8 *)dst;
+    const u8 *s = (const u8 *)src;
+    while (n--) *d++ = *s++;
+    return dst;
+}
+
+void *memmove(void *dst, const void *src, size_t n) {
+    u8 *d = (u8 *)dst;
+    const u8 *s = (const u8 *)src;
+    if (d < s) {
+        while (n--) *d++ = *s++;
+    } else if (d > s) {
+        d += n;
+        s += n;
+        while (n--) *--d = *--s;
+    }
+    return dst;
+}
+
+void *memset(void *dst, int c, size_t n) {
+    u8 *d = (u8 *)dst;
+    while (n--) *d++ = (u8)c;
+    return dst;
+}
+
+int memcmp(const void *a, const void *b, size_t n) {
+    const u8 *pa = (const u8 *)a;
+    const u8 *pb = (const u8 *)b;
+    while (n--) {
+        if (*pa != *pb) return (int)*pa - (int)*pb;
+        pa++;
+        pb++;
+    }
+    return 0;
+}
+
+size_t strlen(const char *s) {
+    size_t n = 0;
+    while (s && s[n]) n++;
+    return n;
+}
+
+size_t strnlen(const char *s, size_t maxlen) {
+    size_t n = 0;
+    while (s && n < maxlen && s[n]) n++;
+    return n;
+}
+
+int strcmp(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return (int)(unsigned char)*a - (int)(unsigned char)*b;
+}
+
+int strncmp(const char *a, const char *b, size_t n) {
+    while (n && *a && *a == *b) { a++; b++; n--; }
+    return n ? (int)(unsigned char)*a - (int)(unsigned char)*b : 0;
+}
+
+char *strcpy(char *dst, const char *src) {
+    char *r = dst;
+    while ((*dst++ = *src++) != 0) {}
+    return r;
+}
+
+char *strncpy(char *dst, const char *src, size_t n) {
+    char *r = dst;
+    while (n && (*dst = *src)) { dst++; src++; n--; }
+    while (n--) *dst++ = '\0';
+    return r;
+}
+
+ssize_t strscpy(char *dst, const char *src, size_t count) {
+    if (count == 0) return -E2BIG;
+    size_t i = 0;
+    while (i + 1 < count && src[i]) {
+        dst[i] = src[i];
+        i++;
+    }
+    dst[i] = '\0';
+    return src[i] ? -E2BIG : (ssize_t)i;
+}
+
+ssize_t strscpy_pad(char *dst, const char *src, size_t count) {
+    ssize_t r = strscpy(dst, src, count);
+    if (r >= 0 && (size_t)r + 1 < count) {
+        memset(dst + r + 1, 0, count - (size_t)r - 1);
+    }
+    return r;
+}
+
+char *strchr(const char *s, int c) {
+    while (*s) {
+        if (*s == (char)c) return (char *)s;
+        s++;
+    }
+    return c == 0 ? (char *)s : NULL;
+}
+
+static void fmt_put(char *buf, size_t size, size_t *pos, char ch) {
+    if (*pos + 1 < size) buf[*pos] = ch;
+    (*pos)++;
+}
+
+static void fmt_str(char *buf, size_t size, size_t *pos, const char *s) {
+    if (!s) s = "(null)";
+    while (*s) fmt_put(buf, size, pos, *s++);
+}
+
+static void fmt_uint(char *buf, size_t size, size_t *pos, u64 v, int base, bool upper, int width, char pad) {
+    char tmp[32];
+    const char *digits = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+    int n = 0;
+    if (v == 0) {
+        tmp[n++] = '0';
+    } else {
+        while (v) {
+            tmp[n++] = digits[v % (u64)base];
+            v /= (u64)base;
+        }
+    }
+    while (n < width) tmp[n++] = pad;
+    while (n--) fmt_put(buf, size, pos, tmp[n]);
+}
+
+int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
+    size_t pos = 0;
+    if (!fmt) return 0;
+    while (*fmt) {
+        if (*fmt != '%') {
+            fmt_put(buf, size, &pos, *fmt++);
+            continue;
+        }
+        fmt++;
+        char pad = ' ';
+        int width = 0;
+        while (*fmt == '0' || *fmt == '-' || *fmt == '+' || *fmt == ' ' || *fmt == '#') {
+            if (*fmt == '0') pad = '0';
+            fmt++;
+        }
+        while (*fmt >= '0' && *fmt <= '9') {
+            width = width * 10 + (*fmt - '0');
+            fmt++;
+        }
+        if (*fmt == '.') {
+            fmt++;
+            if (*fmt == '*') { (void)va_arg(ap, int); fmt++; }
+            else while (*fmt >= '0' && *fmt <= '9') fmt++;
+        }
+        int lcnt = 0;
+        while (*fmt == 'l' || *fmt == 'h' || *fmt == 'z') {
+            if (*fmt == 'l' || *fmt == 'z') lcnt++;
+            fmt++;
+        }
+        char spec = *fmt ? *fmt++ : '\0';
+        switch (spec) {
+        case '%': fmt_put(buf, size, &pos, '%'); break;
+        case 'c': fmt_put(buf, size, &pos, (char)va_arg(ap, int)); break;
+        case 's': fmt_str(buf, size, &pos, va_arg(ap, const char *)); break;
+        case 'd':
+        case 'i': {
+            s64 v = lcnt >= 1 ? va_arg(ap, long) : (s64)va_arg(ap, int);
+            if (v < 0) { fmt_put(buf, size, &pos, '-'); v = -v; }
+            fmt_uint(buf, size, &pos, (u64)v, 10, false, width, pad);
+            break;
+        }
+        case 'u': {
+            u64 v = lcnt >= 1 ? va_arg(ap, unsigned long) : (u64)va_arg(ap, unsigned int);
+            fmt_uint(buf, size, &pos, v, 10, false, width, pad);
+            break;
+        }
+        case 'x':
+        case 'X': {
+            u64 v = lcnt >= 1 ? va_arg(ap, unsigned long) : (u64)va_arg(ap, unsigned int);
+            fmt_uint(buf, size, &pos, v, 16, spec == 'X', width, pad);
+            break;
+        }
+        case 'p': {
+            const void *ptr = va_arg(ap, const void *);
+            if (*fmt == 'M' && ptr) {
+                const u8 *m = (const u8 *)ptr;
+                fmt++;
+                for (int i = 0; i < 6; i++) {
+                    if (i) fmt_put(buf, size, &pos, ':');
+                    fmt_uint(buf, size, &pos, m[i], 16, false, 2, '0');
+                }
+            } else {
+                fmt_str(buf, size, &pos, "0x");
+                fmt_uint(buf, size, &pos, (u64)(uintptr_t)ptr, 16, false, 0, '0');
+            }
+            break;
+        }
+        default:
+            fmt_put(buf, size, &pos, '%');
+            if (spec) fmt_put(buf, size, &pos, spec);
+            break;
+        }
+    }
+    if (size > 0) buf[pos < size ? pos : size - 1] = '\0';
+    return (int)pos;
+}
+
+int snprintf(char *buf, size_t size, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int r = vsnprintf(buf, size, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+int scnprintf(char *buf, size_t size, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int r = vsnprintf(buf, size, fmt, ap);
+    va_end(ap);
+    if (size == 0) return 0;
+    return r >= (int)size ? (int)size - 1 : r;
+}
+
+int sprintf(char *buf, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int r = vsnprintf(buf, 4096, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+int printk(const char *fmt, ...) {
+    char line[256];
+    va_list ap;
+    va_start(ap, fmt);
+    int r = vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    size_t len = (r < 0) ? 0 : ((size_t)r < sizeof(line) ? (size_t)r : sizeof(line) - 1);
+    dde_log_raw(DDE_LOG_INFO, line, len);
+    return r;
+}
+
+/* --------------------------------------------------------------------------
+ * Allocators (kmalloc / vmalloc / pages / DMA)
+ * -------------------------------------------------------------------------- */
+struct dde_alloc_hdr {
+    size_t size;
+    size_t magic;
+};
+#define DDE_ALLOC_MAGIC 0x444445414c4c4f43ULL
+
+void *kmalloc(size_t size, gfp_t flags) {
+    if (!g_ops || !g_ops->alloc_pool) return NULL;
+    if (size == 0) size = 16;
+    size_t total = size + sizeof(struct dde_alloc_hdr);
+    struct dde_alloc_hdr *hdr = (struct dde_alloc_hdr *)g_ops->alloc_pool(g_ops->ctx, total, 64);
+    if (!hdr) return NULL;
+    hdr->size = size;
+    hdr->magic = DDE_ALLOC_MAGIC;
+    void *p = (void *)(hdr + 1);
+    if (flags & __GFP_ZERO) memset(p, 0, size);
+    return p;
+}
+
+void *kzalloc(size_t size, gfp_t flags) { return kmalloc(size, flags | __GFP_ZERO); }
+void *kcalloc(size_t n, size_t size, gfp_t flags) { return kzalloc(n * size, flags); }
+void *kmalloc_array(size_t n, size_t size, gfp_t flags) { return kmalloc(n * size, flags); }
+
+void *krealloc(const void *p, size_t new_size, gfp_t flags) {
+    if (!p) return kmalloc(new_size, flags);
+    if (new_size == 0) { kfree(p); return NULL; }
+    const struct dde_alloc_hdr *hdr = ((const struct dde_alloc_hdr *)p) - 1;
+    void *np = kmalloc(new_size, flags);
+    if (!np) return NULL;
+    size_t copy_len = hdr->size < new_size ? hdr->size : new_size;
+    memcpy(np, p, copy_len);
+    kfree(p);
+    return np;
+}
+
+void kfree(const void *ptr) {
+    if (!ptr || !g_ops || !g_ops->free_pool) return;
+    struct dde_alloc_hdr *hdr = ((struct dde_alloc_hdr *)ptr) - 1;
+    if (hdr->magic == DDE_ALLOC_MAGIC) {
+        hdr->magic = 0;
+        g_ops->free_pool(g_ops->ctx, hdr);
+    }
+}
+
+void *vmalloc(unsigned long size) { return kmalloc((size_t)size, GFP_KERNEL); }
+void *vzalloc(unsigned long size) { return kzalloc((size_t)size, GFP_KERNEL); }
+void *kvcalloc(size_t n, size_t size, gfp_t flags) { return kcalloc(n, size, flags); }
+void *kvzalloc(size_t size, gfp_t flags) { return kzalloc(size, flags); }
+void  vfree(const void *addr) { kfree(addr); }
+void  kvfree(const void *addr) { kfree(addr); }
+
+struct page *alloc_pages(gfp_t gfp_mask, unsigned int order) {
+    if (!g_ops || !g_ops->alloc_pages) return NULL;
+    size_t npages = (size_t)1u << order;
+    void *mem = g_ops->alloc_pages(g_ops->ctx, npages);
+    if (!mem) return NULL;
+    struct page *pg = (struct page *)kzalloc(sizeof(*pg), gfp_mask);
+    if (!pg) {
+        g_ops->free_pages(g_ops->ctx, mem, npages);
+        return NULL;
+    }
+    pg->virt_addr = mem;
+    pg->order = order;
+    atomic_set(&pg->_refcount, 1);
+    for (int i = 0; i < g_num_tracked_pages; i++) {
+        if (!g_tracked_pages[i]) { g_tracked_pages[i] = pg; return pg; }
+    }
+    if (g_num_tracked_pages < MAX_TRACKED_PAGES) {
+        g_tracked_pages[g_num_tracked_pages++] = pg;
+    }
+    return pg;
+}
+
+void __free_pages(struct page *page, unsigned int order) {
+    if (!page) return;
+    for (int i = 0; i < g_num_tracked_pages; i++) {
+        if (g_tracked_pages[i] == page) { g_tracked_pages[i] = NULL; break; }
+    }
+    if (page->virt_addr && g_ops && g_ops->free_pages) {
+        g_ops->free_pages(g_ops->ctx, page->virt_addr, (size_t)1u << order);
+    }
+    kfree(page);
+}
+
+struct page *virt_to_head_page(const void *x) {
+    uintptr_t addr = (uintptr_t)x;
+    for (int i = 0; i < g_num_tracked_pages; i++) {
+        struct page *pg = g_tracked_pages[i];
+        if (!pg || !pg->virt_addr) continue;
+        uintptr_t base = (uintptr_t)pg->virt_addr;
+        size_t sz = PAGE_SIZE << pg->order;
+        if (addr >= base && addr < base + sz) return pg;
+    }
+    return NULL;
+}
+
+struct page *page_pool_dev_alloc_frag(struct page_pool *pool, u32 *offset, u32 size) {
+    unsigned int order = get_order(size > PAGE_SIZE ? size : PAGE_SIZE);
+    struct page *pg = alloc_pages(GFP_ATOMIC, order);
+    if (!pg) return NULL;
+    pg->pp = pool;
+    if (offset) *offset = 0;
+    return pg;
+}
+
+void page_pool_put_full_page(struct page_pool *pool, struct page *page, bool allow_direct) {
+    (void)pool; (void)allow_direct;
+    if (page) put_page(page);
+}
+
+void page_pool_destroy(struct page_pool *pool) {
+    if (pool) kfree(pool);
+}
+
+/* IDR (integer ID -> pointer table) */
+void idr_init(struct idr *idr) {
+    if (!idr) return;
+    idr->slots = NULL;
+    idr->cap = 0;
+}
+
+void idr_destroy(struct idr *idr) {
+    if (!idr) return;
+    if (idr->slots) kfree(idr->slots);
+    idr->slots = NULL;
+    idr->cap = 0;
+}
+
+int idr_alloc(struct idr *idr, void *ptr, int start, int end, gfp_t gfp) {
+    if (!idr || start < 0) return -EINVAL;
+    int limit = (end > 0) ? end : 4096;
+    if (limit > 8192) limit = 8192;
+    if (!idr->slots || idr->cap < limit) {
+        int new_cap = limit < 256 ? 256 : limit;
+        void **ns = (void **)kcalloc((size_t)new_cap, sizeof(void *), gfp);
+        if (!ns) return -ENOMEM;
+        if (idr->slots) {
+            memcpy(ns, idr->slots, (size_t)idr->cap * sizeof(void *));
+            kfree(idr->slots);
+        }
+        idr->slots = ns;
+        idr->cap = new_cap;
+    }
+    for (int i = start; i < limit; i++) {
+        if (!idr->slots[i]) {
+            idr->slots[i] = ptr ? ptr : (void *)1;
+            return i;
+        }
+    }
+    return -ENOSPC;
+}
+
+void *idr_remove(struct idr *idr, unsigned long id) {
+    if (!idr || !idr->slots || id >= (unsigned long)idr->cap) return NULL;
+    void *old = idr->slots[id];
+    idr->slots[id] = NULL;
+    return old == (void *)1 ? NULL : old;
+}
+
+void *idr_find(const struct idr *idr, unsigned long id) {
+    if (!idr || !idr->slots || id >= (unsigned long)idr->cap) return NULL;
+    void *p = idr->slots[id];
+    return p == (void *)1 ? NULL : p;
+}
+
+void *idr_get_next(struct idr *idr, int *nextid) {
+    if (!idr || !idr->slots || !nextid) return NULL;
+    for (int i = *nextid; i < idr->cap; i++) {
+        if (idr->slots[i]) {
+            *nextid = i;
+            return idr->slots[i] == (void *)1 ? NULL : idr->slots[i];
+        }
+    }
+    return NULL;
+}
+
+/* Cooperative kthreads backed by dde_fiber.S */
+static void dde_kthread_exit(int rc) {
+    (void)rc;
+    if (g_current_kthread) {
+        g_current_kthread->running = false;
+        g_current_kthread->woken = false;
+        dde_fiber_switch(&g_current_kthread->sp, g_main_sp);
+    }
+}
+
+struct task_struct *kthread_run(int (*threadfn)(void *data), void *data, const char *namefmt, ...) {
+    (void)namefmt;
+    if (!threadfn || g_num_kthreads >= MAX_KTHREADS) return ERR_PTR(-ENOMEM);
+    struct task_struct *kt = (struct task_struct *)kzalloc(sizeof(*kt), GFP_KERNEL);
+    if (!kt) return ERR_PTR(-ENOMEM);
+    const size_t stack_sz = 32768;
+    void *stack = kmalloc(stack_sz, GFP_KERNEL | __GFP_ZERO);
+    if (!stack) {
+        kfree(kt);
+        return ERR_PTR(-ENOMEM);
+    }
+    kt->fn = threadfn;
+    kt->data = data;
+    kt->stack_base = stack;
+    kt->running = true;
+    kt->parked = false;
+    kt->should_stop = false;
+    kt->woken = true;
+
+    uintptr_t top = ((uintptr_t)stack + stack_sz) & ~(uintptr_t)15;
+    uint64_t *sp = (uint64_t *)top;
+    *(--sp) = (uint64_t)(uintptr_t)dde_fiber_trampoline; /* ret target */
+    *(--sp) = 0;                                         /* rbp */
+    *(--sp) = 0;                                         /* rbx */
+    *(--sp) = (uint64_t)(uintptr_t)threadfn;             /* r12 */
+    *(--sp) = (uint64_t)(uintptr_t)data;                 /* r13 */
+    *(--sp) = (uint64_t)(uintptr_t)dde_kthread_exit;     /* r14 */
+    *(--sp) = 0;                                         /* r15 */
+    kt->sp = sp;
+
+    g_kthreads[g_num_kthreads++] = kt;
+    return kt;
+}
+
+int wake_up_process(struct task_struct *p) {
+    if (!p || !p->running) return 0;
+    int was = p->woken ? 0 : 1;
+    p->woken = true;
+    return was;
+}
+
+int kthread_park(struct task_struct *k) {
+    if (!k) return 0;
+    k->parked = true;
+    return 0;
+}
+
+void kthread_unpark(struct task_struct *k) {
+    if (!k) return;
+    k->parked = false;
+    k->woken = true;
+}
+
+int kthread_stop(struct task_struct *k) {
+    if (!k) return 0;
+    k->should_stop = true;
+    k->parked = false;
+    k->woken = true;
+    for (int i = 0; i < 64 && k->running; i++) {
+        g_current_kthread = k;
+        dde_fiber_switch(&g_main_sp, k->sp);
+        g_current_kthread = NULL;
+    }
+    for (int i = 0; i < g_num_kthreads; i++) {
+        if (g_kthreads[i] == k) g_kthreads[i] = NULL;
+    }
+    if (k->stack_base) kfree(k->stack_base);
+    kfree(k);
+    return 0;
+}
+
+bool kthread_should_stop(void) {
+    return g_current_kthread ? g_current_kthread->should_stop : true;
+}
+
+bool kthread_should_park(void) {
+    return g_current_kthread ? g_current_kthread->parked : false;
+}
+
+void kthread_parkme(void) {
+    if (g_current_kthread) {
+        g_current_kthread->parked = true;
+        dde_fiber_switch(&g_current_kthread->sp, g_main_sp);
+    }
+}
+
+void schedule(void) {
+    if (g_current_kthread) {
+        dde_fiber_switch(&g_current_kthread->sp, g_main_sp);
+    } else {
+        dde_core_poll_once();
+    }
+}
+
+void get_page(struct page *page) { if (page) atomic_inc(&page->_refcount); }
+void put_page(struct page *page) {
+    if (page && atomic_dec_and_test(&page->_refcount)) {
+        __free_pages(page, page->order);
+    }
+}
+
+/* DMA (UEFI x86_64 identity-mapped physical == virtual) */
+void *dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle, gfp_t gfp) {
+    (void)dev; (void)gfp;
+    if (!g_ops || !g_ops->alloc_pages) return NULL;
+    size_t npages = DIV_ROUND_UP(size, PAGE_SIZE);
+    if (npages == 0) npages = 1;
+    void *mem = g_ops->alloc_pages(g_ops->ctx, npages);
+    if (!mem) return NULL;
+    memset(mem, 0, npages * PAGE_SIZE);
+    if (dma_handle) *dma_handle = (dma_addr_t)(uintptr_t)mem;
+    wmb();
+    return mem;
+}
+
+void dma_free_coherent(struct device *dev, size_t size, void *cpu_addr, dma_addr_t dma_handle) {
+    (void)dev; (void)dma_handle;
+    if (!cpu_addr || !g_ops || !g_ops->free_pages) return;
+    size_t npages = DIV_ROUND_UP(size, PAGE_SIZE);
+    if (npages == 0) npages = 1;
+    g_ops->free_pages(g_ops->ctx, cpu_addr, npages);
+}
+
+dma_addr_t dma_map_single(struct device *dev, void *ptr, size_t size, enum dma_data_direction dir) {
+    (void)dev; (void)size; (void)dir;
+    wmb();
+    return (dma_addr_t)(uintptr_t)ptr;
+}
+
+void dma_unmap_single(struct device *dev, dma_addr_t addr, size_t size, enum dma_data_direction dir) {
+    (void)dev; (void)addr; (void)size; (void)dir;
+    rmb();
+}
+
+dma_addr_t dma_map_page(struct device *dev, struct page *page, size_t offset, size_t size, enum dma_data_direction dir) {
+    (void)dev; (void)size; (void)dir;
+    wmb();
+    return (dma_addr_t)((uintptr_t)page_address(page) + offset);
+}
+
+void dma_unmap_page(struct device *dev, dma_addr_t addr, size_t size, enum dma_data_direction dir) {
+    (void)dev; (void)addr; (void)size; (void)dir;
+    rmb();
+}
+
+/* --------------------------------------------------------------------------
+ * Time, delays, timers, workqueues
+ * -------------------------------------------------------------------------- */
+unsigned long dde_jiffies(void) {
+    if (!g_ops || !g_ops->time_us) return jiffies;
+    unsigned long now = (unsigned long)(g_ops->time_us(g_ops->ctx) / 1000ULL);
+    jiffies = now;
+    return now;
+}
+
+void udelay(unsigned long usecs) {
+    if (g_ops && g_ops->stall_us && usecs > 0) g_ops->stall_us(g_ops->ctx, usecs);
+}
+
+void mdelay(unsigned long msecs) {
+    while (msecs--) udelay(1000);
+}
+
+void usleep_range(unsigned long min_us, unsigned long max_us) {
+    (void)max_us;
+    udelay(min_us);
+}
+
+void msleep(unsigned int msecs) {
+    mdelay(msecs);
+}
+
+unsigned long msleep_interruptible(unsigned int msecs) {
+    mdelay(msecs);
+    return 0;
+}
+
+void timer_setup(struct timer_list *timer, void (*callback)(struct timer_list *), unsigned int flags) {
+    memset(timer, 0, sizeof(*timer));
+    timer->function = callback;
+    timer->flags = flags;
+    timer->active = false;
+}
+
+int mod_timer(struct timer_list *timer, unsigned long expires) {
+    int was_active = timer->active ? 1 : 0;
+    timer->expires = expires;
+    timer->active = true;
+    for (int i = 0; i < g_num_timers; i++) {
+        if (g_timers[i] == timer) return was_active;
+    }
+    if (g_num_timers < MAX_TIMERS) {
+        g_timers[g_num_timers++] = timer;
+    }
+    return was_active;
+}
+
+int del_timer(struct timer_list *timer) {
+    int was_active = timer->active ? 1 : 0;
+    timer->active = false;
+    return was_active;
+}
+int del_timer_sync(struct timer_list *timer) { return del_timer(timer); }
+int timer_delete_sync(struct timer_list *timer) { return del_timer(timer); }
+int timer_shutdown_sync(struct timer_list *timer) { return del_timer(timer); }
+
+static void delayed_work_timer_fn(struct timer_list *t) {
+    struct delayed_work *dw = container_of(t, struct delayed_work, timer);
+    dw->delayed_pending = false;
+    schedule_work(&dw->work);
+}
+
+bool schedule_work(struct work_struct *work) {
+    if (!work || !work->func) return false;
+    if (work->pending) return false;
+    if (g_num_works < MAX_WORKS) {
+        work->pending = true;
+        g_works[g_num_works++] = work;
+        return true;
+    }
+    return false;
+}
+
+bool schedule_delayed_work(struct delayed_work *dwork, unsigned long delay) {
+    if (!dwork) return false;
+    if (delay == 0) return schedule_work(&dwork->work);
+    dwork->delayed_pending = true;
+    timer_setup(&dwork->timer, delayed_work_timer_fn, 0);
+    mod_timer(&dwork->timer, dde_jiffies() + delay);
+    return true;
+}
+
+bool cancel_work_sync(struct work_struct *work) {
+    if (!work) return false;
+    bool was = work->pending;
+    work->pending = false;
+    return was;
+}
+
+bool cancel_delayed_work(struct delayed_work *dwork) {
+    if (!dwork) return false;
+    bool was = dwork->delayed_pending || dwork->work.pending;
+    del_timer_sync(&dwork->timer);
+    dwork->delayed_pending = false;
+    dwork->work.pending = false;
+    return was;
+}
+
+bool cancel_delayed_work_sync(struct delayed_work *dwork) { return cancel_delayed_work(dwork); }
+
+void flush_scheduled_work(void) {
+    int limit = 16;
+    while (g_num_works > 0 && limit-- > 0) {
+        int n = g_num_works;
+        g_num_works = 0;
+        for (int i = 0; i < n; i++) {
+            struct work_struct *w = g_works[i];
+            if (w && w->pending && w->func) {
+                w->pending = false;
+                w->func(w);
+            }
+        }
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * PCI bus emulation backed by UEFI EFI_PCI_IO_PROTOCOL
+ * -------------------------------------------------------------------------- */
+int pci_register_driver(struct pci_driver *drv) {
+    if (!drv || g_num_pci_drivers >= MAX_PCI_DRIVERS) return -ENOMEM;
+    g_pci_drivers[g_num_pci_drivers++] = drv;
+    return 0;
+}
+
+void pci_unregister_driver(struct pci_driver *drv) {
+    for (int i = 0; i < g_num_pci_drivers; i++) {
+        if (g_pci_drivers[i] == drv) g_pci_drivers[i] = NULL;
+    }
+}
+
+int pci_enable_device(struct pci_dev *dev) {
+    if (!g_ops || !g_ops->pci_enable_io_mem_bm || !dev) return 0;
+    return g_ops->pci_enable_io_mem_bm(dev->uefi_pci_handle);
+}
+int pci_enable_device_mem(struct pci_dev *dev) { return pci_enable_device(dev); }
+void pci_disable_device(struct pci_dev *dev) { (void)dev; }
+
+void pci_set_master(struct pci_dev *dev) {
+    u16 cmd = 0;
+    pci_read_config_word(dev, PCI_COMMAND, &cmd);
+    cmd |= PCI_COMMAND_MASTER | PCI_COMMAND_MEMORY | PCI_COMMAND_IO;
+    pci_write_config_word(dev, PCI_COMMAND, cmd);
+}
+
+void pci_clear_master(struct pci_dev *dev) {
+    u16 cmd = 0;
+    pci_read_config_word(dev, PCI_COMMAND, &cmd);
+    cmd &= (u16)~PCI_COMMAND_MASTER;
+    pci_write_config_word(dev, PCI_COMMAND, cmd);
+}
+
+int pci_select_bars(struct pci_dev *dev, unsigned long flags) {
+    int bars = 0;
+    for (int i = 0; i < 6; i++) {
+        if ((dev->resource[i].flags & flags) && pci_resource_len(dev, i) > 0) {
+            bars |= (1 << i);
+        }
+    }
+    return bars;
+}
+
+int pci_request_selected_regions(struct pci_dev *dev, int bars, const char *res_name) {
+    (void)dev; (void)bars; (void)res_name;
+    return 0;
+}
+void pci_release_selected_regions(struct pci_dev *dev, int bars) { (void)dev; (void)bars; }
+int pci_request_regions(struct pci_dev *dev, const char *res_name) { (void)dev; (void)res_name; return 0; }
+void pci_release_regions(struct pci_dev *dev) { (void)dev; }
+
+void __iomem *pci_ioremap_bar(struct pci_dev *pdev, int bar) {
+    if (!pdev || bar < 0 || bar >= 6) return NULL;
+    return ioremap(pdev->resource[bar].start, (size_t)pci_resource_len(pdev, bar));
+}
+
+int pci_read_config_byte(const struct pci_dev *dev, int where, u8 *val) {
+    if (!g_ops || !g_ops->pci_read_cfg || !dev) { *val = 0; return -ENODEV; }
+    *val = (u8)g_ops->pci_read_cfg(dev->uefi_pci_handle, (u32)where, 1);
+    return 0;
+}
+int pci_read_config_word(const struct pci_dev *dev, int where, u16 *val) {
+    if (!g_ops || !g_ops->pci_read_cfg || !dev) { *val = 0; return -ENODEV; }
+    *val = (u16)g_ops->pci_read_cfg(dev->uefi_pci_handle, (u32)where, 2);
+    return 0;
+}
+int pci_read_config_dword(const struct pci_dev *dev, int where, u32 *val) {
+    if (!g_ops || !g_ops->pci_read_cfg || !dev) { *val = 0; return -ENODEV; }
+    *val = g_ops->pci_read_cfg(dev->uefi_pci_handle, (u32)where, 4);
+    return 0;
+}
+int pci_write_config_byte(const struct pci_dev *dev, int where, u8 val) {
+    if (!g_ops || !g_ops->pci_write_cfg || !dev) return -ENODEV;
+    g_ops->pci_write_cfg(dev->uefi_pci_handle, (u32)where, 1, val);
+    return 0;
+}
+int pci_write_config_word(const struct pci_dev *dev, int where, u16 val) {
+    if (!g_ops || !g_ops->pci_write_cfg || !dev) return -ENODEV;
+    g_ops->pci_write_cfg(dev->uefi_pci_handle, (u32)where, 2, val);
+    return 0;
+}
+int pci_write_config_dword(const struct pci_dev *dev, int where, u32 val) {
+    if (!g_ops || !g_ops->pci_write_cfg || !dev) return -ENODEV;
+    g_ops->pci_write_cfg(dev->uefi_pci_handle, (u32)where, 4, val);
+    return 0;
+}
+
+int pci_find_capability(struct pci_dev *dev, int cap) {
+    u16 status = 0;
+    pci_read_config_word(dev, PCI_STATUS, &status);
+    if (!(status & 0x10)) return 0;
+    u8 pos = 0;
+    pci_read_config_byte(dev, PCI_CAPABILITY_LIST, &pos);
+    pos &= 0xfc;
+    int ttl = 48;
+    while (pos >= 0x40 && ttl-- > 0) {
+        u8 id = 0, next = 0;
+        pci_read_config_byte(dev, pos, &id);
+        if (id == (u8)cap) return pos;
+        pci_read_config_byte(dev, pos + 1, &next);
+        pos = next & 0xfc;
+    }
+    return 0;
+}
+
+int pci_set_mwi(struct pci_dev *dev) { (void)dev; return 0; }
+void pci_clear_mwi(struct pci_dev *dev) { (void)dev; }
+int pci_save_state(struct pci_dev *dev) { (void)dev; return 0; }
+void pci_restore_state(struct pci_dev *dev) { (void)dev; }
+int pci_set_power_state(struct pci_dev *dev, pci_power_t state) { (void)dev; (void)state; return 0; }
+int pci_enable_wake(struct pci_dev *dev, pci_power_t state, bool enable) { (void)dev; (void)state; (void)enable; return 0; }
+bool pci_channel_offline(const struct pci_dev *pdev) { (void)pdev; return false; }
+void pci_disable_pcie_error_reporting(struct pci_dev *dev) { (void)dev; }
+int pci_enable_pcie_error_reporting(struct pci_dev *dev) { (void)dev; return 0; }
+int pcie_capability_read_word(struct pci_dev *dev, int pos, u16 *val) {
+    if (!dev || !dev->pcie_cap) { *val = 0; return -EINVAL; }
+    return pci_read_config_word(dev, dev->pcie_cap + pos, val);
+}
+int pcie_capability_write_word(struct pci_dev *dev, int pos, u16 val) {
+    if (!dev || !dev->pcie_cap) return -EINVAL;
+    return pci_write_config_word(dev, dev->pcie_cap + pos, val);
+}
+
+/* --------------------------------------------------------------------------
+ * Polled IRQ management
+ * -------------------------------------------------------------------------- */
+int request_irq(unsigned int irq, irq_handler_t handler, unsigned long flags, const char *name, void *dev) {
+    (void)flags; (void)name;
+    for (int i = 0; i < MAX_IRQ_SLOTS; i++) {
+        if (!g_irqs[i].used) {
+            g_irqs[i].used = true;
+            g_irqs[i].irq = irq;
+            g_irqs[i].handler = handler;
+            g_irqs[i].dev_id = dev;
+            g_irqs[i].disabled = false;
+            return 0;
+        }
+    }
+    return -ENOMEM;
+}
+
+void free_irq(unsigned int irq, void *dev_id) {
+    for (int i = 0; i < MAX_IRQ_SLOTS; i++) {
+        if (g_irqs[i].used && g_irqs[i].irq == irq && g_irqs[i].dev_id == dev_id) {
+            g_irqs[i].used = false;
+            g_irqs[i].handler = NULL;
+        }
+    }
+}
+
+void synchronize_irq(unsigned int irq) { (void)irq; }
+void disable_irq(unsigned int irq) {
+    for (int i = 0; i < MAX_IRQ_SLOTS; i++) {
+        if (g_irqs[i].used && g_irqs[i].irq == irq) g_irqs[i].disabled = true;
+    }
+}
+void enable_irq(unsigned int irq) {
+    for (int i = 0; i < MAX_IRQ_SLOTS; i++) {
+        if (g_irqs[i].used && g_irqs[i].irq == irq) g_irqs[i].disabled = false;
+    }
+}
+
+void tasklet_init(struct tasklet_struct *t, void (*func)(unsigned long), unsigned long data) {
+    if (!t) return;
+    t->func = func;
+    t->data = data;
+    t->scheduled = false;
+    t->enabled = true;
+    for (int i = 0; i < g_num_tasklets; i++) {
+        if (g_tasklets[i] == t) return;
+    }
+    if (g_num_tasklets < MAX_TASKLETS) g_tasklets[g_num_tasklets++] = t;
+}
+
+void tasklet_schedule(struct tasklet_struct *t) {
+    if (t && t->enabled) t->scheduled = true;
+}
+
+void tasklet_kill(struct tasklet_struct *t) {
+    if (!t) return;
+    t->scheduled = false;
+    t->enabled = false;
+}
+
+int request_firmware(const struct firmware **fw_out, const char *name, struct device *device) {
+    (void)device;
+    if (!fw_out || !name || !g_ops || !g_ops->read_firmware) return -ENOENT;
+    uint8_t *data = NULL;
+    size_t len = 0;
+    int32_t rc = g_ops->read_firmware(g_ops->ctx, name, &data, &len);
+    if (rc != 0) return rc;
+    struct firmware *fw = (struct firmware *)kzalloc(sizeof(*fw), GFP_KERNEL);
+    if (!fw) {
+        if (data && g_ops->free_pool) g_ops->free_pool(g_ops->ctx, data);
+        return -ENOMEM;
+    }
+    fw->data = data;
+    fw->size = len;
+    *fw_out = fw;
+    return 0;
+}
+
+int firmware_request_nowarn(const struct firmware **fw_out, const char *name, struct device *device) {
+    return request_firmware(fw_out, name, device);
+}
+
+void release_firmware(const struct firmware *fw) {
+    if (!fw) return;
+    if (fw->data && g_ops && g_ops->free_pool) g_ops->free_pool(g_ops->ctx, (void *)fw->data);
+    kfree(fw);
+}
+
+void __iomem * const *pcim_iomap_table(struct pci_dev *pdev) {
+    for (int i = 0; i < 6; i++) {
+        g_pcim_iomap[i] = pdev ? pci_ioremap_bar(pdev, i) : NULL;
+    }
+    return g_pcim_iomap;
+}
+
+void skb_queue_head_init(struct sk_buff_head *list) {
+    list->next = (struct sk_buff *)list;
+    list->prev = (struct sk_buff *)list;
+    list->qlen = 0;
+    spin_lock_init(&list->lock);
+}
+
+void __skb_queue_tail(struct sk_buff_head *list, struct sk_buff *newsk) {
+    struct sk_buff *prev = list->prev;
+    newsk->next = (struct sk_buff *)list;
+    newsk->prev = prev;
+    prev->next = newsk;
+    list->prev = newsk;
+    list->qlen++;
+}
+
+void skb_queue_tail(struct sk_buff_head *list, struct sk_buff *newsk) {
+    __skb_queue_tail(list, newsk);
+}
+
+struct sk_buff *__skb_dequeue(struct sk_buff_head *list) {
+    if (list->qlen == 0) return NULL;
+    struct sk_buff *skb = list->next;
+    list->next = skb->next;
+    skb->next->prev = (struct sk_buff *)list;
+    skb->next = skb->prev = NULL;
+    list->qlen--;
+    return skb;
+}
+
+struct sk_buff *skb_dequeue(struct sk_buff_head *list) {
+    return __skb_dequeue(list);
+}
+
+void skb_queue_purge(struct sk_buff_head *list) {
+    struct sk_buff *skb;
+    while ((skb = skb_dequeue(list)) != NULL) dev_kfree_skb(skb);
+}
+
+/* --------------------------------------------------------------------------
+ * sk_buff + net_device + NAPI
+ * -------------------------------------------------------------------------- */
+struct sk_buff *__alloc_skb(unsigned int size, gfp_t gfp_mask, int flags, int node) {
+    (void)flags; (void)node;
+    struct sk_buff *skb = (struct sk_buff *)kzalloc(sizeof(*skb), gfp_mask);
+    if (!skb) return NULL;
+    unsigned int alloc_sz = ALIGN(size + 64, 64);
+    unsigned char *buf = (unsigned char *)kmalloc(alloc_sz, gfp_mask | __GFP_ZERO);
+    if (!buf) {
+        kfree(skb);
+        return NULL;
+    }
+    skb->head = buf;
+    skb->data = buf;
+    skb->tail = buf;
+    skb->end = buf + alloc_sz;
+    skb->truesize = alloc_sz + (unsigned int)sizeof(*skb);
+    atomic_set(&skb->users, 1);
+    return skb;
+}
+
+struct sk_buff *alloc_skb(unsigned int size, gfp_t priority) {
+    return __alloc_skb(size, priority, 0, 0);
+}
+
+struct sk_buff *netdev_alloc_skb(struct net_device *dev, unsigned int length) {
+    struct sk_buff *skb = alloc_skb(length + 64, GFP_ATOMIC);
+    if (skb) skb->dev = dev;
+    return skb;
+}
+
+struct sk_buff *netdev_alloc_skb_ip_align(struct net_device *dev, unsigned int length) {
+    struct sk_buff *skb = netdev_alloc_skb(dev, length + NET_IP_ALIGN);
+    if (skb) skb_reserve(skb, NET_IP_ALIGN);
+    return skb;
+}
+
+struct sk_buff *napi_alloc_skb(void *napi, unsigned int length) {
+    struct napi_struct *n = (struct napi_struct *)napi;
+    return netdev_alloc_skb_ip_align(n ? n->dev : NULL, length);
+}
+
+void *netdev_alloc_frag(unsigned int fragsz) {
+    return kmalloc(fragsz, GFP_ATOMIC | __GFP_ZERO);
+}
+
+void skb_free_frag(void *addr) {
+    kfree(addr);
+}
+
+struct sk_buff *build_skb(void *data, unsigned int frag_size) {
+    if (!data) return NULL;
+    struct sk_buff *skb = (struct sk_buff *)kzalloc(sizeof(*skb), GFP_ATOMIC);
+    if (!skb) return NULL;
+    skb->head = (unsigned char *)data;
+    skb->data = (unsigned char *)data;
+    skb->tail = (unsigned char *)data;
+    skb->end = (unsigned char *)data + frag_size;
+    skb->truesize = frag_size + (unsigned int)sizeof(*skb);
+    atomic_set(&skb->users, 1);
+    return skb;
+}
+
+void dev_kfree_skb(struct sk_buff *skb) {
+    if (!skb) return;
+    if (atomic_read(&skb->users) > 0 && !atomic_dec_and_test(&skb->users)) return;
+    for (unsigned short i = 0; i < skb->shinfo.nr_frags; i++) {
+        if (skb->shinfo.frags[i].page) put_page(skb->shinfo.frags[i].page);
+    }
+    if (skb->head) kfree(skb->head);
+    kfree(skb);
+}
+void dev_kfree_skb_any(struct sk_buff *skb) { dev_kfree_skb(skb); }
+void dev_kfree_skb_irq(struct sk_buff *skb) { dev_kfree_skb(skb); }
+void consume_skb(struct sk_buff *skb) { dev_kfree_skb(skb); }
+void kfree_skb(struct sk_buff *skb) { dev_kfree_skb(skb); }
+
+__be16 eth_type_trans(struct sk_buff *skb, struct net_device *dev) {
+    skb->dev = dev;
+    skb->mac_header = (u16)(skb->data - skb->head);
+    if (skb->len >= ETH_HLEN) {
+        const struct ethhdr *eth = (const struct ethhdr *)skb->data;
+        skb->protocol = eth->h_proto;
+        skb_pull(skb, ETH_HLEN);
+        skb->network_header = (u16)(skb->data - skb->head);
+        return eth->h_proto;
+    }
+    return 0;
+}
+
+__wsum csum_partial(const void *buff, int len, __wsum wsum) {
+    const u8 *p = (const u8 *)buff;
+    u64 sum = (u32)wsum;
+    while (len >= 2) {
+        u16 w = (u16)p[0] | ((u16)p[1] << 8);
+        sum += w;
+        p += 2;
+        len -= 2;
+    }
+    if (len == 1) sum += p[0];
+    while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+    return (__wsum)sum;
+}
+
+u32 ether_crc_le(int length, unsigned char *data) {
+    u32 crc = 0xffffffffu;
+    while (--length >= 0) {
+        unsigned char c = *data++;
+        for (int bit = 0; bit < 8; bit++, c >>= 1) {
+            crc = (crc >> 1) ^ (((crc ^ c) & 1) ? 0xedb88320u : 0u);
+        }
+    }
+    return crc;
+}
+
+void netif_napi_add_weight(struct net_device *dev, struct napi_struct *napi, int (*poll)(struct napi_struct *, int), int weight) {
+    memset(napi, 0, sizeof(*napi));
+    napi->dev = dev;
+    napi->poll = poll;
+    napi->weight = weight > 0 ? weight : 64;
+    for (int i = 0; i < g_num_napis; i++) {
+        if (g_napis[i] == napi) return;
+    }
+    if (g_num_napis < MAX_NAPIS) g_napis[g_num_napis++] = napi;
+}
+
+void netif_napi_del(struct napi_struct *napi) {
+    if (!napi) return;
+    napi->enabled = false;
+    napi->scheduled = false;
+    for (int i = 0; i < g_num_napis; i++) {
+        if (g_napis[i] == napi) g_napis[i] = NULL;
+    }
+}
+
+void napi_enable(struct napi_struct *n)  { if (n) n->enabled = true; }
+void napi_disable(struct napi_struct *n) { if (n) { n->enabled = false; n->scheduled = false; } }
+
+bool napi_schedule_prep(struct napi_struct *n) {
+    if (!n || !n->enabled || n->scheduled) return false;
+    n->scheduled = true;
+    return true;
+}
+void __napi_schedule(struct napi_struct *n) { if (n && n->enabled) n->scheduled = true; }
+void napi_schedule(struct napi_struct *n)   { if (napi_schedule_prep(n)) __napi_schedule(n); }
+bool napi_complete_done(struct napi_struct *n, int work_done) {
+    (void)work_done;
+    if (n) n->scheduled = false;
+    return true;
+}
+
+int netif_receive_skb(struct sk_buff *skb) {
+    if (!skb) return 0;
+    /* Reconstruct Ethernet header if eth_type_trans pulled it earlier. */
+    const u8 *frame = skb->head + skb->mac_header;
+    size_t frame_len = (size_t)(skb->data - frame) + skb->len;
+    if (frame_len >= ETH_HLEN) {
+        if (g_rx_interceptor && g_rx_interceptor(frame, frame_len)) {
+            dev_kfree_skb(skb);
+            return 0;
+        }
+        dde_host_deliver_rx(frame, frame_len);
+    }
+    dev_kfree_skb(skb);
+    return 0;
+}
+
+int napi_gro_receive(struct napi_struct *napi, struct sk_buff *skb) {
+    (void)napi;
+    return netif_receive_skb(skb);
+}
+
+static struct sk_buff *g_napi_frags_skb = NULL;
+struct sk_buff *napi_get_frags(struct napi_struct *napi) {
+    if (!g_napi_frags_skb) g_napi_frags_skb = netdev_alloc_skb(napi ? napi->dev : NULL, 2048);
+    return g_napi_frags_skb;
+}
+int napi_gro_frags(struct napi_struct *napi) {
+    (void)napi;
+    if (g_napi_frags_skb) {
+        struct sk_buff *s = g_napi_frags_skb;
+        g_napi_frags_skb = NULL;
+        return netif_receive_skb(s);
+    }
+    return 0;
+}
+
+struct net_device *alloc_etherdev_mqs(int sizeof_priv, unsigned int txqs, unsigned int rxqs) {
+    (void)txqs; (void)rxqs;
+    struct net_device *dev = (struct net_device *)kzalloc(sizeof(*dev), GFP_KERNEL);
+    if (!dev) return NULL;
+    if (sizeof_priv > 0) {
+        dev->priv = kzalloc((size_t)sizeof_priv, GFP_KERNEL);
+        if (!dev->priv) { kfree(dev); return NULL; }
+    }
+    strcpy(dev->name, "eth0");
+    dev->mtu = ETH_DATA_LEN;
+    dev->min_mtu = 68;
+    dev->max_mtu = 9000;
+    dev->addr_len = ETH_ALEN;
+    dev->flags = IFF_BROADCAST | IFF_MULTICAST;
+    dev->present = true;
+    INIT_LIST_HEAD(&dev->mc.list);
+    INIT_LIST_HEAD(&dev->uc.list);
+    return dev;
+}
+
+void free_netdev(struct net_device *dev) {
+    if (!dev) return;
+    if (g_active_netdev == dev) g_active_netdev = NULL;
+    if (dev->priv) kfree(dev->priv);
+    kfree(dev);
+}
+
+int register_netdev(struct net_device *dev) {
+    g_active_netdev = dev;
+    return 0;
+}
+
+void unregister_netdev(struct net_device *dev) {
+    if (g_active_netdev == dev) g_active_netdev = NULL;
+}
+
+/* --------------------------------------------------------------------------
+ * Driver lifecycle & UEFI host bridge API
+ * -------------------------------------------------------------------------- */
+static const struct pci_device_id *match_pci_driver(struct pci_driver *drv, const struct pci_dev *pdev) {
+    if (!drv || !drv->id_table) return NULL;
+    for (const struct pci_device_id *id = drv->id_table; id->vendor || id->device; id++) {
+        if (id->vendor != PCI_ANY_ID && id->vendor != pdev->vendor) continue;
+        if (id->device != PCI_ANY_ID && id->device != pdev->device) continue;
+        if (id->subvendor != PCI_ANY_ID && id->subvendor != pdev->subsystem_vendor) continue;
+        if (id->subdevice != PCI_ANY_ID && id->subdevice != pdev->subsystem_device) continue;
+        return id;
+    }
+    return NULL;
+}
+
+static int32_t dde_poll_impl(void) {
+    /* 1. Fire expired timers */
+    unsigned long now = dde_jiffies();
+    for (int i = 0; i < g_num_timers; i++) {
+        struct timer_list *t = g_timers[i];
+        if (t && t->active && time_after_eq(now, t->expires)) {
+            t->active = false;
+            if (t->function) t->function(t);
+        }
+    }
+
+    /* 2. Run queued work items */
+    flush_scheduled_work();
+
+    /* 3. Poll registered IRQ handlers */
+    for (int i = 0; i < MAX_IRQ_SLOTS; i++) {
+        if (g_irqs[i].used && !g_irqs[i].disabled && g_irqs[i].handler) {
+            g_irqs[i].handler((int)g_irqs[i].irq, g_irqs[i].dev_id);
+        }
+    }
+
+    /* 3b. Run scheduled tasklets (used by mt792x_irq_tasklet) */
+    for (int i = 0; i < g_num_tasklets; i++) {
+        struct tasklet_struct *t = g_tasklets[i];
+        if (t && t->enabled && t->scheduled && t->func) {
+            t->scheduled = false;
+            t->func(t->data);
+        }
+    }
+
+    /* 4. Drain scheduled NAPI polls (and proactively poll enabled NAPIs) */
+    for (int i = 0; i < g_num_napis; i++) {
+        struct napi_struct *n = g_napis[i];
+        if (n && n->enabled && n->poll) {
+            n->poll(n, n->weight);
+        }
+    }
+
+    /* 5. Step any runnable cooperative kthreads (e.g. mt76_worker) */
+    if (!g_current_kthread) {
+        for (int i = 0; i < g_num_kthreads; i++) {
+            struct task_struct *kt = g_kthreads[i];
+            if (kt && kt->running && kt->woken && !kt->parked) {
+                kt->woken = false;
+                g_current_kthread = kt;
+                dde_fiber_switch(&g_main_sp, kt->sp);
+                g_current_kthread = NULL;
+            }
+        }
+    }
+    return 0;
+}
+
+void dde_core_poll_once(void) {
+    (void)dde_poll_impl();
+}
+
+int32_t dde_core_raw_eth_tx(const uint8_t *data, size_t len) {
+    if (!g_active_netdev || !g_active_netdev->netdev_ops || !g_active_netdev->netdev_ops->ndo_start_xmit) {
+        return -ENODEV;
+    }
+    if (!data || len == 0 || len > 2048) return -EINVAL;
+    struct sk_buff *skb = netdev_alloc_skb(g_active_netdev, (unsigned int)len + 16);
+    if (!skb) return -ENOMEM;
+    skb_put_data(skb, data, (unsigned int)len);
+    skb->mac_header = (u16)(skb->data - skb->head);
+    skb->ip_summed = CHECKSUM_NONE;
+    if (len >= ETH_HLEN) {
+        const struct ethhdr *eth = (const struct ethhdr *)skb->data;
+        skb->protocol = eth->h_proto;
+        skb->network_header = (u16)(skb->mac_header + ETH_HLEN);
+    }
+    netdev_tx_t rc = g_active_netdev->netdev_ops->ndo_start_xmit(skb, g_active_netdev);
+    if (rc != NETDEV_TX_OK) {
+        dev_kfree_skb(skb);
+        return -EBUSY;
+    }
+    return 0;
+}
+
+static int32_t dde_probe_pci_impl(const struct dde_pci_desc *desc) {
+    if (!desc) return -EINVAL;
+    memset(&g_active_pdev, 0, sizeof(g_active_pdev));
+    g_active_pdev.uefi_pci_handle = desc->pci_handle;
+    g_active_pdev.vendor = desc->vendor;
+    g_active_pdev.device = desc->device;
+    g_active_pdev.subsystem_vendor = desc->subsys_vendor;
+    g_active_pdev.subsystem_device = desc->subsys_device;
+    g_active_pdev.revision = (u8)(desc->class_rev & 0xffu);
+    g_active_pdev.class = desc->class_rev >> 8;
+    g_active_pdev.bus_storage.number = desc->bus;
+    g_active_pdev.bus = &g_active_pdev.bus_storage;
+    g_active_pdev.devfn = desc->devfn;
+    g_active_pdev.irq = 11;
+    g_active_pdev.dev.name = "dde-pci0";
+    g_active_pdev.dev.dma_mask = &g_active_pdev.dev.dma_mask_val;
+    g_active_pdev.dev.dma_mask_val = DMA_BIT_MASK(64);
+    g_active_pdev.dev.coherent_dma_mask = DMA_BIT_MASK(64);
+
+    for (int i = 0; i < 6; i++) {
+        g_active_pdev.resource[i].start = desc->bar_addr[i];
+        g_active_pdev.resource[i].end = desc->bar_len[i] ? (desc->bar_addr[i] + desc->bar_len[i] - 1) : 0;
+        g_active_pdev.resource[i].flags = desc->bar_flags[i];
+    }
+    int pcie = pci_find_capability(&g_active_pdev, PCI_CAP_ID_EXP);
+    if (pcie > 0) {
+        g_active_pdev.pcie_cap = (u8)pcie;
+        g_active_pdev.is_pcie = true;
+    }
+
+    for (int i = 0; i < g_num_pci_drivers; i++) {
+        struct pci_driver *drv = g_pci_drivers[i];
+        const struct pci_device_id *id = match_pci_driver(drv, &g_active_pdev);
+        if (!id) continue;
+
+        printk("dde: probing %04x:%04x with driver %s\n", desc->vendor, desc->device, drv->name ? drv->name : "?");
+        int rc = drv->probe(&g_active_pdev, id);
+        if (rc != 0) {
+            printk("dde: probe failed rc=%d\n", rc);
+            return rc;
+        }
+        g_active_drv = drv;
+        g_probed = true;
+
+        if (g_active_netdev && g_active_netdev->netdev_ops && g_active_netdev->netdev_ops->ndo_open) {
+            g_active_netdev->flags |= IFF_UP;
+            g_active_netdev->running = true;
+            rc = g_active_netdev->netdev_ops->ndo_open(g_active_netdev);
+            if (rc != 0) {
+                printk("dde: ndo_open failed rc=%d\n", rc);
+                return rc;
+            }
+            if (g_active_netdev->netdev_ops->ndo_set_rx_mode) {
+                g_active_netdev->netdev_ops->ndo_set_rx_mode(g_active_netdev);
+            }
+            /* Pump initial link watchdog & workqueue until carrier comes up */
+            for (int p = 0; p < 2000 && !netif_carrier_ok(g_active_netdev); p++) {
+                dde_poll_impl();
+                udelay(1000);
+            }
+            if (dde_post_probe_attach_sim80211) {
+                rc = dde_post_probe_attach_sim80211(g_active_netdev->dev_addr);
+                if (rc != 0) return rc;
+            }
+        }
+        if (dde_mac80211_has_hw && dde_mac80211_has_hw()) {
+            rc = dde_mac80211_open();
+            if (rc != 0) {
+                printk("dde: mac80211_open failed rc=%d\n", rc);
+                return rc;
+            }
+            return 0;
+        }
+        if (!g_active_netdev) {
+            printk("dde: probe registered neither net_device nor ieee80211_hw\n");
+            return -ENODEV;
+        }
+        return 0;
+    }
+    return -ENODEV;
+}
+
+static int32_t dde_tx_packet_impl(const uint8_t *data, size_t len) {
+    if (dde_mac80211_has_hw && dde_mac80211_has_hw()) {
+        return dde_mac80211_tx_eth(data, len);
+    }
+    return dde_core_raw_eth_tx(data, len);
+}
+
+static int32_t dde_get_mac_impl(uint8_t out_mac[6]) {
+    if (dde_mac80211_has_hw && dde_mac80211_has_hw()) {
+        return dde_mac80211_get_mac(out_mac);
+    }
+    if (!g_active_netdev || !out_mac) return -ENODEV;
+    memcpy(out_mac, g_active_netdev->dev_addr, ETH_ALEN);
+    return 0;
+}
+
+static int32_t dde_link_up_impl(void) {
+    if (dde_mac80211_has_hw && dde_mac80211_has_hw()) {
+        return dde_mac80211_link_up();
+    }
+    if (!g_active_netdev) return 0;
+    return netif_carrier_ok(g_active_netdev) ? 1 : 0;
+}
+
+static void dde_shutdown_impl(void) {
+    if (dde_mac80211_has_hw && dde_mac80211_has_hw()) {
+        dde_mac80211_close();
+    }
+    g_rx_interceptor = NULL;
+    if (g_active_netdev && g_active_netdev->running &&
+        g_active_netdev->netdev_ops && g_active_netdev->netdev_ops->ndo_stop) {
+        g_active_netdev->running = false;
+        g_active_netdev->flags &= ~IFF_UP;
+        g_active_netdev->netdev_ops->ndo_stop(g_active_netdev);
+    }
+    if (g_probed && g_active_drv && g_active_drv->remove) {
+        g_active_drv->remove(&g_active_pdev);
+        g_probed = false;
+    }
+    if (__dde_exit_ptr) __dde_exit_ptr();
+    g_active_drv = NULL;
+    g_active_netdev = NULL;
+}
+
+__attribute__((visibility("default")))
+int32_t dde_module_entry(const struct dde_host_ops *ops, struct dde_driver_api *api) {
+    if (!ops || !api || ops->abi_version != UEFI_DRIVERS_ABI_VERSION) return -EINVAL;
+    g_ops = ops;
+    g_num_pci_drivers = 0;
+    g_num_timers = 0;
+    g_num_works = 0;
+    g_num_napis = 0;
+    g_num_tasklets = 0;
+    g_num_kthreads = 0;
+    g_num_tracked_pages = 0;
+    g_current_kthread = NULL;
+    g_rx_interceptor = NULL;
+    (void)dde_jiffies();
+    memset(g_irqs, 0, sizeof(g_irqs));
+
+    int rc = 0;
+    if (__dde_init_ptr) {
+        rc = __dde_init_ptr();
+    } else if (__dde_registered_init) {
+        rc = __dde_registered_init();
+    } else {
+        return -ENOENT;
+    }
+    if (rc != 0) return rc;
+
+    api->abi_version = UEFI_DRIVERS_ABI_VERSION;
+    api->driver_count = (uint32_t)g_num_pci_drivers;
+    api->probe_pci = dde_probe_pci_impl;
+    api->poll = dde_poll_impl;
+    api->tx_packet = dde_tx_packet_impl;
+    api->get_mac = dde_get_mac_impl;
+    api->link_up = dde_link_up_impl;
+    api->shutdown = dde_shutdown_impl;
+    api->is_wifi = dde_is_wifi_module() ? 1u : 0u;
+    api->wifi_scan = dde_mac80211_scan;
+    api->wifi_connect = dde_mac80211_connect;
+    api->wifi_disconnect = dde_mac80211_disconnect;
+    api->wifi_status = dde_mac80211_status;
+    return 0;
+}
