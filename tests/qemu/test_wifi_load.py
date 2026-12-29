@@ -168,7 +168,7 @@ def main() -> int:
     if not qemu:
         raise FileNotFoundError("qemu-system-x86_64 not found in PATH")
     ovmf_code, ovmf_vars_src = find_ovmf()
-    accel = os.environ.get("QEMU_ACCEL", "kvm" if pathlib.Path("/dev/kvm").exists() else "tcg")
+    accel = os.environ.get("QEMU_ACCEL", "kvm" if os.access("/dev/kvm", os.R_OK | os.W_OK) else "tcg")
 
     print(
         f"Running QEMU OVMF ({accel}) load test on {len(targets)} Wi-Fi .udrv module(s) with {args.jobs} worker(s)...",

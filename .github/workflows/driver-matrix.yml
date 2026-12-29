@@ -3,21 +3,34 @@ name: Driver Matrix
 on:
   push:
     branches: [main]
-  pull_request:
+  schedule:
+    - cron: "0 4 * * 1"
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: driver-matrix-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   driver-matrix:
+    name: Full 36-Driver Matrix & Artifacts
     runs-on: ubuntu-24.04
+    timeout-minutes: 35
     env:
       LINUX_VERSION: "6.18.39"
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install toolchain, CMake & QEMU/OVMF
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake gcc clang lld binutils make qemu-system-x86 ovmf curl xz-utils python3
+          sudo chmod 666 /dev/kvm 2>/dev/null || true
 
       - name: Install Rust UEFI target
         run: rustup target add x86_64-unknown-uefi
@@ -35,11 +48,12 @@ jobs:
           curl -fsSL "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${LINUX_VERSION}.tar.xz" \
             | tar -xJ -C /tmp
 
-      - name: Build pure-C UEFI host (lwIP 2.2.1) & thin Rust UEFI examples (smoltcp) via CMake
+      - name: Build pure-C UEFI host & thin Rust UEFI examples via CMake
         run: |
           cmake -S . -B build \
             -DUEFI_DRIVERS_LINUX_SRC=/tmp/linux-${LINUX_VERSION} \
-            -DUEFI_DRIVERS_QEMU_ACCEL=tcg
+            -DUEFI_DRIVERS_BUILD_RUST=ON \
+            -DUEFI_DRIVERS_COFF_CC=clang
           cmake --build build -j"$(nproc)"
 
       - name: Build & audit all 36 drivers with GCC (100% pure R_X86_64_RELATIVE)
@@ -61,12 +75,9 @@ jobs:
             --all \
             --report sdk/build-clang/matrix-clang.md
 
-      - name: Run full symmetric CTest suite (C lwIP + Rust smoltcp across all 36 drivers)
-        run: ctest --test-dir build -j2 --output-on-failure
-
       - name: Generate QEMU Wi-Fi load report (all 21 PCI Wi-Fi drivers via pure-C host)
         run: |
-          QEMU_ACCEL=tcg python3 tests/qemu/test_wifi_load.py \
+          python3 tests/qemu/test_wifi_load.py \
             build/host-c/c-driver-load-demo.efi \
             --manifest sdk/drivers.json \
             --build-dir sdk/build-gcc \

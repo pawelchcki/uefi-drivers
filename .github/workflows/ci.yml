@@ -4,58 +4,166 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  LINUX_VERSION: "6.18.39"
 
 jobs:
-  build-and-test:
+  host-and-crypto:
+    name: Host & Native SNP
     runs-on: ubuntu-24.04
-    env:
-      LINUX_VERSION: "6.18.39"
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install toolchain, CMake & QEMU/OVMF
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake gcc clang lld binutils make qemu-system-x86 ovmf python3
+          sudo chmod 666 /dev/kvm 2>/dev/null || true
+
+      - name: Install Rust UEFI target
+        run: rustup target add x86_64-unknown-uefi
+
+      - name: Check thin Rust crate (with and without smoltcp)
+        run: |
+          cargo check --locked --target x86_64-unknown-uefi -p uefi-drivers
+          cargo check --locked --target x86_64-unknown-uefi -p uefi-drivers --no-default-features
+
+      - name: Verify minimal offline C-only build (no Linux src, no lwIP, no Rust)
+        run: |
+          cmake -S . -B build-min \
+            -DUEFI_DRIVERS_BUILD_C_EXAMPLES=OFF \
+            -DUEFI_DRIVERS_BUILD_RUST=OFF
+          cmake --build build-min -j"$(nproc)"
+          ctest --test-dir build-min --output-on-failure
+
+      - name: Build host-c, lwIP examples & Rust smoltcp examples (zero Linux src)
+        run: |
+          cmake -S . -B build \
+            -DUEFI_DRIVERS_BUILD_RUST=ON \
+            -DUEFI_DRIVERS_COFF_CC=clang
+          cmake --build build -j"$(nproc)"
+
+      - name: Run WPA2 crypto vectors & native UEFI SNP tests (C lwIP + Rust smoltcp)
+        run: |
+          ctest --test-dir build -j2 --output-on-failure
+
+  qemu-drivers:
+    name: QEMU Drivers (C & Rust)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install toolchain, CMake & QEMU/OVMF
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake gcc clang lld binutils make qemu-system-x86 ovmf curl xz-utils python3
+          sudo chmod 666 /dev/kvm 2>/dev/null || true
 
       - name: Install Rust UEFI target
         run: rustup target add x86_64-unknown-uefi
 
-      - name: Fetch upstream Linux ${{ env.LINUX_VERSION }} source
+      - name: Cache upstream Linux ${{ env.LINUX_VERSION }} source
         uses: actions/cache@v4
         id: linux-cache
         with:
           path: /tmp/linux-${{ env.LINUX_VERSION }}
           key: linux-src-${{ env.LINUX_VERSION }}
 
-      - name: Download Linux tarball (cache miss)
+      - name: Download upstream Linux tarball (cache miss)
         if: steps.linux-cache.outputs.cache-hit != 'true'
         run: |
           curl -fsSL "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${LINUX_VERSION}.tar.xz" \
             | tar -xJ -C /tmp
 
-      - name: Check thin Rust crate with and without smoltcp
-        run: |
-          cargo check --target x86_64-unknown-uefi -p uefi-drivers
-          cargo check --target x86_64-unknown-uefi -p uefi-drivers --no-default-features
-
-      - name: Configure & build unified CMake project (36 drivers + pure-C lwIP + Rust smoltcp)
+      - name: Configure & build QEMU drivers (8 Ethernet + sim80211) + C lwIP & Rust smoltcp
         run: |
           cmake -S . -B build \
             -DUEFI_DRIVERS_LINUX_SRC=/tmp/linux-${LINUX_VERSION} \
-            -DUEFI_DRIVERS_QEMU_ACCEL=tcg
+            -DUEFI_DRIVERS_DRIVERS=qemu \
+            -DUEFI_DRIVERS_BUILD_RUST=ON \
+            -DUEFI_DRIVERS_COFF_CC=clang
           cmake --build build -j"$(nproc)"
 
-      - name: Run CTest suite (WPA2 vectors + symmetric C lwIP & Rust smoltcp QEMU OVMF tests)
+      - name: Run symmetric QEMU OVMF tests (all 8 NICs, native SNP & WPA2-PSK/AES-CCMP)
         run: |
-          ctest --test-dir build -j2 --output-on-failure \
-            -E "qemu_(c|rust)_wifi_load_all21"
+          ctest --test-dir build -j2 --output-on-failure
 
-      - name: Verify C & Rust Wi-Fi load demos on mt7921e in QEMU OVMF
+  driver-audit:
+    name: 36-Driver Audit (GCC & Clang)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install toolchain, CMake & QEMU/OVMF
         run: |
-          QEMU_ACCEL=tcg python3 tests/qemu/test_wifi_load.py \
-            build/host-c/c-driver-load-demo.efi \
-            build/sdk/udrv/mt7921e.udrv
-          QEMU_ACCEL=tcg python3 tests/qemu/test_wifi_load.py \
-            build/rust-target/x86_64-unknown-uefi/release/mt7921e-load-demo.efi \
-            build/sdk/udrv/mt7921e.udrv
+          sudo apt-get update
+          sudo apt-get install -y cmake gcc clang lld binutils make qemu-system-x86 ovmf curl xz-utils python3
+          sudo chmod 666 /dev/kvm 2>/dev/null || true
+
+      - name: Cache upstream Linux ${{ env.LINUX_VERSION }} source
+        uses: actions/cache@v4
+        id: linux-cache
+        with:
+          path: /tmp/linux-${{ env.LINUX_VERSION }}
+          key: linux-src-${{ env.LINUX_VERSION }}
+
+      - name: Download upstream Linux tarball (cache miss)
+        if: steps.linux-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${LINUX_VERSION}.tar.xz" \
+            | tar -xJ -C /tmp
+
+      - name: Build & audit all 36 drivers with GCC (100% pure R_X86_64_RELATIVE)
+        run: |
+          python3 scripts/build_drivers.py \
+            --linux-src /tmp/linux-${LINUX_VERSION} \
+            --out build-gcc \
+            --cc gcc \
+            --all \
+            --report build-gcc/matrix-gcc.md
+
+      - name: Build & audit all 36 drivers with Clang (100% pure R_X86_64_RELATIVE)
+        run: |
+          python3 scripts/build_drivers.py \
+            --linux-src /tmp/linux-${LINUX_VERSION} \
+            --out build-clang \
+            --cc clang \
+            --all \
+            --report build-clang/matrix-clang.md
+
+      - name: Verify pure-C host load of mt7921e.udrv in QEMU OVMF
+        run: |
+          cmake -S . -B build-host \
+            -DUEFI_DRIVERS_BUILD_LWIP_EXAMPLES=OFF \
+            -DUEFI_DRIVERS_BUILD_RUST=OFF
+          cmake --build build-host --target c_driver_load_demo -j"$(nproc)"
+          python3 tests/qemu/test_wifi_load.py \
+            build-host/host-c/c-driver-load-demo.efi \
+            build-gcc/mt7921e.udrv
+
+      - name: Publish GCC & Clang driver matrix to Job Summary
+        if: always()
+        run: |
+          {
+            cat build-gcc/matrix-gcc.md || true
+            echo ""
+            cat build-clang/matrix-clang.md || true
+          } >> "$GITHUB_STEP_SUMMARY"

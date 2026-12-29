@@ -108,7 +108,7 @@ def main():
             if args.load_only:
                 (esp_dir / "EFI" / "UEFIDRV" / "LOADONLY").write_bytes(b"1\n")
 
-            accel = os.environ.get("QEMU_ACCEL", "kvm" if pathlib.Path("/dev/kvm").exists() else "tcg")
+            accel = os.environ.get("QEMU_ACCEL", "kvm" if os.access("/dev/kvm", os.R_OK | os.W_OK) else "tcg")
             cmd = [
                 qemu,
                 "-machine", args.machine,

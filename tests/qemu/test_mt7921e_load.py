@@ -51,7 +51,7 @@ def main():
         shutil.copyfile(efi_bin, esp_dir / "EFI" / "BOOT" / "BOOTX64.EFI")
         shutil.copyfile(udrv_bin, esp_dir / "EFI" / "UEFIDRV" / "MT7921E.UDRV")
 
-        accel = os.environ.get("QEMU_ACCEL", "kvm" if pathlib.Path("/dev/kvm").exists() else "tcg")
+        accel = os.environ.get("QEMU_ACCEL", "kvm" if os.access("/dev/kvm", os.R_OK | os.W_OK) else "tcg")
         cmd = [
             qemu,
             "-machine", "q35",
