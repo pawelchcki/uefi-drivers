@@ -78,7 +78,7 @@ jobs:
         run: rustup target add x86_64-unknown-uefi
 
       - name: Cache upstream Linux ${{ env.LINUX_VERSION }} source
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         id: linux-cache
         with:
           path: /tmp/linux-${{ env.LINUX_VERSION }}
@@ -119,7 +119,7 @@ jobs:
           sudo chmod 666 /dev/kvm 2>/dev/null || true
 
       - name: Cache upstream Linux ${{ env.LINUX_VERSION }} source
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         id: linux-cache
         with:
           path: /tmp/linux-${{ env.LINUX_VERSION }}
