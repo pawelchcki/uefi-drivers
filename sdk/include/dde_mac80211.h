@@ -258,7 +258,6 @@ static inline bool idr_is_empty(const struct idr *idr) {
 #define idr_for_each_entry(idr, entry, id) \
     for ((id) = 0; ((entry) = idr_get_next((idr), &(id))) != NULL; ++(id))
 
-struct page_pool { struct device *dev; enum dma_data_direction dma_dir; };
 struct page_pool_params {
     unsigned int flags;
     unsigned int order;
@@ -270,14 +269,33 @@ struct page_pool_params {
     unsigned int max_len;
     unsigned int offset;
 };
+struct page_pool {
+    struct device *dev;
+    enum dma_data_direction dma_dir;
+    struct page_pool_params p;
+};
 #define PP_FLAG_DMA_MAP      BIT(0)
 #define PP_FLAG_DMA_SYNC_DEV BIT(1)
 static inline struct page_pool *page_pool_create(const struct page_pool_params *params) {
     struct page_pool *pp = (struct page_pool *)kzalloc(sizeof(*pp), GFP_KERNEL);
     if (!pp) return ERR_PTR(-ENOMEM);
-    pp->dev = params ? params->dev : NULL;
-    pp->dma_dir = params ? params->dma_dir : DMA_FROM_DEVICE;
+    if (params) {
+        pp->p = *params;
+        pp->dev = params->dev;
+        pp->dma_dir = params->dma_dir;
+    } else {
+        pp->dma_dir = DMA_FROM_DEVICE;
+    }
     return pp;
+}
+static inline struct page *page_pool_alloc_pages(struct page_pool *pool, gfp_t gfp) {
+    struct page *pg = alloc_pages(gfp, pool ? pool->p.order : 0);
+    if (pg) pg->pp = pool;
+    return pg;
+}
+static inline void page_pool_recycle_direct(struct page_pool *pool, struct page *page) {
+    (void)pool;
+    if (page) put_page(page);
 }
 static inline struct page *pp_page_to_nmdesc(struct page *page) { return page; }
 struct page *page_pool_dev_alloc_frag(struct page_pool *pool, u32 *offset, u32 size);
@@ -351,7 +369,7 @@ struct nlattr { u16 nla_len; u16 nla_type; };
 struct netlink_callback { int dummy; };
 struct device_node { int dummy; };
 struct sdio_func { int dummy; };
-enum tc_setup_type { TC_SETUP_QDISC_MQPRIO = 0 };
+/* enum tc_setup_type defined in dde_linux_compat.h */
 
 struct rate_info {
     u8  flags;

@@ -18,9 +18,8 @@ use uefi::{
     proto::media::file::{File, FileAttribute, FileInfo, FileMode},
     runtime::{self, ResetType},
 };
-use uefi_drivers::{DdeNetDevice, count_snp_handles, find_pci_devices};
+use uefi_drivers::{DdeModule, DdeNetDevice, count_snp_handles, find_pci_devices};
 
-const EXPECTED_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0xde, 0xad, 0x01];
 const GATEWAY_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
 const HTTP_HOST_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 100);
 const HTTP_PORT: u16 = 8080;
@@ -85,24 +84,98 @@ fn read_esp_file(path: &CStr16) -> Result<Vec<u8>, &'static str> {
 fn run_demo() -> Result<(), &'static str> {
     log_line("UDRV_E1000_START");
 
-    let snp_count = count_snp_handles();
+    let mut snp_count = count_snp_handles();
+    if snp_count != 0 {
+        log_line(&format!(
+            "disconnecting_firmware_snp_handles count={snp_count}"
+        ));
+        for pci in find_pci_devices(None, None) {
+            if (pci.class_rev >> 24) == 0x02 {
+                let _ = boot::disconnect_controller(pci.handle, None, None);
+            }
+        }
+        snp_count = count_snp_handles();
+        log_line(&format!("snp_handles_after_disconnect={snp_count}"));
+    }
     if snp_count != 0 {
         return Err("expected 0 OVMF SNP handles");
     }
 
-    let devs = find_pci_devices(Some(0x8086), Some(0x100e));
-    let pci = devs.first().ok_or("PCI 8086:100e e1000 not found")?;
+    let udrv = read_esp_file(cstr16!("\\EFI\\UEFIDRV\\DRIVER.UDRV"))
+        .or_else(|_| read_esp_file(cstr16!("\\EFI\\UEFIDRV\\E1000.UDRV")))?;
+    log_line(&format!("loaded_driver_bytes={}", udrv.len()));
 
-    let udrv = read_esp_file(cstr16!("\\EFI\\UEFIDRV\\E1000.UDRV"))?;
-    log_line(&format!("loaded_e1000_bytes={}", udrv.len()));
+    // Load-only + -ENODEV verification mode (for non-QEMU real-hardware drivers).
+    if read_esp_file(cstr16!("\\EFI\\UEFIDRV\\LOADONLY")).is_ok() {
+        let mut module = DdeModule::load(&udrv, Some(log_str), None)?;
+        let driver_count = module.driver_count();
+        let is_wifi = module.is_wifi();
+        if driver_count == 0 {
+            return Err("expected driver_count >= 1");
+        }
+        let devs = find_pci_devices(Some(0x8086), Some(0x100e));
+        let non_match = devs.first().ok_or("expected QEMU 8086:100e PCI device")?;
+        let probe_rc = module.try_probe_pci(non_match);
+        if probe_rc != -19 {
+            log_line(&format!("unexpected_probe_rc={probe_rc}"));
+            return Err("expected -ENODEV (-19) for non-matching PCI device");
+        }
+        module.shutdown();
+        log_line(&format!(
+            "UDRV_ETH_LOAD_PASS bytes={} drivers={} is_wifi={} non_match_rc={}",
+            udrv.len(),
+            driver_count,
+            is_wifi as u8,
+            probe_rc
+        ));
+        return Ok(());
+    }
 
-    let mut dev = DdeNetDevice::load_and_probe(&udrv, pci, Some(log_str))?;
+    // Probe any PCI Ethernet / network controller (class 0x02), falling back to all PCI devices.
+    let all_pci = find_pci_devices(None, None);
+    let mut candidates: Vec<_> = all_pci
+        .iter()
+        .filter(|d| (d.class_rev >> 24) == 0x02)
+        .collect();
+    if candidates.is_empty() {
+        candidates.extend(all_pci.iter());
+    }
+
+    let mut probed: Option<DdeNetDevice> = None;
+    for pci in candidates {
+        log_line(&format!(
+            "trying_pci {:04x}:{:04x} class={:06x}",
+            pci.vendor,
+            pci.device,
+            pci.class_rev >> 8
+        ));
+        match DdeNetDevice::load_and_probe(&udrv, pci, Some(log_str)) {
+            Ok(dev) => {
+                probed = Some(dev);
+                break;
+            }
+            Err(e) => {
+                log_line(&format!(
+                    "probe_skip {:04x}:{:04x}: {e}",
+                    pci.vendor, pci.device
+                ));
+            }
+        }
+    }
+    let mut dev = probed.ok_or("no matching PCI Ethernet device probed")?;
     let mac = dev.mac();
-    if mac != EXPECTED_MAC {
-        return Err("MAC mismatch");
+    if mac == [0u8; 6] || (mac[0] & 0x01) != 0 {
+        return Err("invalid MAC address");
+    }
+
+    // Give link detection a chance to settle if carrier wasn't up immediately after ndo_open.
+    let link_deadline = dev.now_ms() + 5_000;
+    while !dev.link_up() && dev.now_ms() < link_deadline {
+        dev.poll_driver();
+        boot::stall(Duration::from_millis(5));
     }
     if !dev.link_up() {
-        return Err("e1000 link not up");
+        return Err("NIC link not up");
     }
 
     let mut cfg = Config::new(EthernetAddress(mac).into());
