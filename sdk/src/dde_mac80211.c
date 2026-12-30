@@ -31,6 +31,9 @@ static u16    g_tx_seq = 0, g_aid = 0;
 
 static u8   g_pmk[32], g_ptk[48], g_gtk[16], g_anonce[32], g_snonce[32];
 static u8   g_gtk_id = 1;
+static u8   g_pending_m1[256];
+static size_t g_pending_m1_len = 0;
+static bool g_pending_install_keys = false;
 static bool g_ptk_installed = false, g_gtk_installed = false, g_hw_crypto = false;
 static u64  g_tx_pn = 1, g_rx_pn_ucast = 0, g_rx_pn_mcast = 0;
 static struct ieee80211_key_conf g_ptk_conf, g_gtk_conf;
@@ -79,7 +82,8 @@ static u8 g_cur_channel = 1;
 
 static void tx_80211_raw_key(const u8 *frame, size_t len,
                              struct ieee80211_sta *sta,
-                             struct ieee80211_key_conf *key) {
+                             struct ieee80211_key_conf *key,
+                             u32 tx_flags) {
     if (!g_hw || !g_hw->ops || !g_hw->ops->tx) return;
     unsigned int headroom = g_hw->extra_tx_headroom > 64u ? g_hw->extra_tx_headroom : 64u;
     struct sk_buff *skb = alloc_skb((unsigned int)len + headroom + 64u, GFP_ATOMIC);
@@ -88,6 +92,7 @@ static void tx_80211_raw_key(const u8 *frame, size_t len,
     skb_put_data(skb, frame, (unsigned int)len);
     struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
     memset(info, 0, sizeof(*info));
+    info->flags = tx_flags;
     info->band = (g_cur_channel <= 14) ? NL80211_BAND_2GHZ : NL80211_BAND_5GHZ;
     info->control.vif = &g_vif;
     info->control.hw_key = key;
@@ -100,7 +105,7 @@ static void tx_80211_raw_key(const u8 *frame, size_t len,
 }
 
 static void tx_80211_raw(const u8 *frame, size_t len, struct ieee80211_sta *sta) {
-    tx_80211_raw_key(frame, len, sta, NULL);
+    tx_80211_raw_key(frame, len, sta, NULL, 0);
 }
 
 static void fill_channel(struct ieee80211_channel *ch, u8 channel) {
@@ -165,10 +170,21 @@ void ieee80211_scan_completed(struct ieee80211_hw *hw, struct cfg80211_scan_info
     g_hw_scan_done = true;
 }
 
+static void install_wpa2_keys(void);
+
 static bool poll_until(enum sta_state min_state, unsigned long timeout_ms) {
     unsigned long deadline = dde_jiffies() + timeout_ms;
     while (g_state < min_state && time_before(dde_jiffies(), deadline)) {
         dde_core_poll_once();
+        if (g_pending_install_keys) {
+            g_pending_install_keys = false;
+            /* Flush plaintext EAPOL M4 to hardware before installing PTK/GTK. */
+            for (int k = 0; k < 20; k++) {
+                dde_core_poll_once();
+                udelay(1000);
+            }
+            install_wpa2_keys();
+        }
         udelay(500);
     }
     return g_state >= min_state;
@@ -246,7 +262,8 @@ static void send_eapol_key(u16 key_info, u16 key_len, const u8 replay[8],
     u8 mic[20];
     dde_hmac_sha1(g_ptk, 16, e, eapol_len, mic);
     memcpy(e + 81, mic, 16);
-    tx_80211_raw(buf, 32 + eapol_len, &g_ap_sta);
+    tx_80211_raw_key(buf, 32 + eapol_len, g_sta_added ? &g_ap_sta : NULL, NULL,
+                     IEEE80211_TX_CTL_USE_MINRATE);
 }
 
 static bool unwrap_m3_gtk(const u8 *kd, size_t kd_len) {
@@ -318,14 +335,23 @@ static void handle_eapol_rx(const u8 *eapol, size_t len) {
     bool ack      = (key_info & 0x0080u) != 0;
     bool mic_flag = (key_info & 0x0100u) != 0;
 
-    if ((g_state == STA_ASSOC_OK || g_state == STA_EAPOL_WAIT_M1) && pairwise && ack && !mic_flag) {
-        memcpy(g_anonce, eapol + 17, 32);
-        gen_snonce(g_snonce);
-        dde_wpa2_derive_ptk(g_pmk, g_target_bssid, g_vif.addr, g_anonce, g_snonce, g_ptk);
-        g_state = STA_EAPOL_WAIT_M3;
-        printk("mac80211: WPA2 M1 received -> sending M2\n");
-        send_eapol_key(0x010Au, 16, replay, g_snonce, WPA2_RSN_IE, sizeof(WPA2_RSN_IE));
-        return;
+    if (pairwise && ack && !mic_flag) {
+        if (g_state == STA_ASSOC_OK && !g_sta_added) {
+            if (len <= sizeof(g_pending_m1)) {
+                memcpy(g_pending_m1, eapol, len);
+                g_pending_m1_len = len;
+            }
+            return;
+        }
+        if (g_state == STA_EAPOL_WAIT_M1 || g_state == STA_EAPOL_WAIT_M3) {
+            memcpy(g_anonce, eapol + 17, 32);
+            gen_snonce(g_snonce);
+            dde_wpa2_derive_ptk(g_pmk, g_target_bssid, g_vif.addr, g_anonce, g_snonce, g_ptk);
+            g_state = STA_EAPOL_WAIT_M3;
+            printk("mac80211: WPA2 M1 received -> sending M2\n");
+            send_eapol_key(0x010Au, 16, replay, g_snonce, WPA2_RSN_IE, sizeof(WPA2_RSN_IE));
+            return;
+        }
     }
 
     if (g_state == STA_EAPOL_WAIT_M3 && pairwise && ack && mic_flag &&
@@ -342,7 +368,7 @@ static void handle_eapol_rx(const u8 *eapol, size_t len) {
         }
         if ((key_info & 0x1000u) && !unwrap_m3_gtk(eapol + 99, kd_len)) return;
         send_eapol_key(0x030Au, 0, replay, NULL, NULL, 0);
-        install_wpa2_keys();
+        g_pending_install_keys = true;
     }
 }
 
@@ -424,6 +450,12 @@ static void handle_data_rx(const u8 *f, size_t flen, u16 fc, u16 stype) {
     }
 
     size_t hdr_len = (stype == IEEE80211_STYPE_QOS_DATA) ? 26 : 24;
+    if ((fc & IEEE80211_FCTL_PROTECTED) && g_hw_crypto &&
+        plain_len >= hdr_len + 16 &&
+        memcmp(plain + hdr_len, LLC_SNAP_HDR, 6) != 0 &&
+        memcmp(plain + hdr_len + 8, LLC_SNAP_HDR, 6) == 0) {
+        hdr_len += 8;
+    }
     if (plain_len < hdr_len + 8 || memcmp(plain + hdr_len, LLC_SNAP_HDR, 6) != 0) return;
 
     u16 ethertype = get_be16_at(plain + hdr_len + 6);
@@ -695,8 +727,9 @@ int32_t dde_mac80211_connect(const uint8_t *ssid, size_t ssid_len,
         if (g_scan_results[i].ssid_len == ssid_len &&
             memcmp(g_scan_results[i].ssid, ssid, ssid_len) == 0 &&
             g_scan_results[i].security == required_sec) {
-            found = &g_scan_results[i];
-            break;
+            if (!found || (g_scan_results[i].channel > 14 && found->channel <= 14)) {
+                found = &g_scan_results[i];
+            }
         }
     }
     if (!found) {
@@ -710,6 +743,8 @@ int32_t dde_mac80211_connect(const uint8_t *ssid, size_t ssid_len,
     g_target_channel = found->channel;
     g_target_security = required_sec;
     g_ptk_installed = g_gtk_installed = g_hw_crypto = false;
+    g_pending_m1_len = 0;
+    g_pending_install_keys = false;
 
     if (g_target_security == DDE_WIFI_SEC_WPA2) {
         printk("mac80211: deriving WPA2 PMK (PBKDF2-HMAC-SHA1 4096)...\n");
@@ -766,6 +801,11 @@ int32_t dde_mac80211_connect(const uint8_t *ssid, size_t ssid_len,
 
     if (g_target_security == DDE_WIFI_SEC_OPEN) { g_state = STA_CONNECTED; return 0; }
     if (g_state == STA_ASSOC_OK) g_state = STA_EAPOL_WAIT_M1;
+    if (g_pending_m1_len > 0) {
+        size_t plen = g_pending_m1_len;
+        g_pending_m1_len = 0;
+        handle_eapol_rx(g_pending_m1, plen);
+    }
     return (poll_until(STA_CONNECTED, 5000) && g_ptk_installed) ? 0 : -EACCES;
 }
 
@@ -776,6 +816,8 @@ int32_t dde_mac80211_disconnect(void) {
     }
     g_state = STA_IDLE;
     g_ptk_installed = g_gtk_installed = false;
+    g_pending_m1_len = 0;
+    g_pending_install_keys = false;
     return 0;
 }
 
@@ -815,8 +857,21 @@ int32_t dde_mac80211_tx_eth(const uint8_t *eth_frame, size_t len) {
     } else if (g_target_security == DDE_WIFI_SEC_WPA2 && g_hw_crypto) {
         put_le16_at(hdr + 0, get_le16_at(hdr + 0) | IEEE80211_FCTL_PROTECTED);
         memcpy(out, hdr, 24);
-        memcpy(out + 24, plain, plain_len);
-        tx_80211_raw_key(out, 24 + plain_len, &g_ap_sta, &g_ptk_conf);
+        size_t off = 24;
+        if (g_ptk_conf.flags & IEEE80211_KEY_FLAG_GENERATE_IV) {
+            u64 pn = g_tx_pn++;
+            out[off + 0] = (u8)(pn & 0xffu);
+            out[off + 1] = (u8)((pn >> 8) & 0xffu);
+            out[off + 2] = 0;
+            out[off + 3] = (u8)(0x20u | ((g_ptk_conf.keyidx & 3) << 6));
+            out[off + 4] = (u8)((pn >> 16) & 0xffu);
+            out[off + 5] = (u8)((pn >> 24) & 0xffu);
+            out[off + 6] = (u8)((pn >> 32) & 0xffu);
+            out[off + 7] = (u8)((pn >> 40) & 0xffu);
+            off += 8;
+        }
+        memcpy(out + off, plain, plain_len);
+        tx_80211_raw_key(out, off + plain_len, &g_ap_sta, &g_ptk_conf, 0);
     } else {
         memcpy(out, hdr, 24);
         memcpy(out + 24, plain, plain_len);

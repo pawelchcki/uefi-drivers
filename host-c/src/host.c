@@ -6,7 +6,7 @@
 #include "uefi_drivers.h"
 #include "elf_internal.h"
 
-#define UDRV_RX_RING_CAP      256u
+#define UDRV_RX_RING_CAP      512u
 #define UDRV_RX_MAX_FRAME     4096u
 #define UDRV_POOL_SLAB_MAGIC  0x5544534C55445256ULL
 #define UDRV_POOL_PAGES_MAGIC 0x5544504755445256ULL
@@ -62,6 +62,7 @@ struct udrv_host_state {
     void                *page1_chunks[UDRV_PAGE1_MAX_CHUNKS];
     size_t               page1_chunk_count;
     struct udrv_dma_map  dma_maps[UDRV_MAX_DMA_MAPS];
+    size_t               dma_map_high_water;
     int                  dma_logged;
     uint64_t             tsc_start;
     uint64_t             tsc_per_us;
@@ -246,6 +247,9 @@ static void *alloc_dma_pages_raw(struct udrv_host_state *st, size_t pages)
     st->dma_maps[slot].used = 1;
     st->dma_maps[slot].via_pci = via_pci;
     st->dma_maps[slot].mapped = mapped;
+    if (slot + 1u > st->dma_map_high_water) {
+        st->dma_map_high_water = slot + 1u;
+    }
 
     memset(ptr, 0, pages * 4096u);
     return ptr;
@@ -267,6 +271,10 @@ static void free_dma_pages_raw(struct udrv_host_state *st, void *ptr, size_t pag
             st->dma_maps[i].host = NULL;
             st->dma_maps[i].mapping = NULL;
             st->dma_maps[i].pci_io = NULL;
+            while (st->dma_map_high_water > 0 &&
+                   !st->dma_maps[st->dma_map_high_water - 1u].used) {
+                st->dma_map_high_water--;
+            }
             if (mapped && mapping && owner && owner->Unmap) {
                 (void)owner->Unmap(owner, mapping);
             }
@@ -462,7 +470,11 @@ static uint64_t UDRV_SYSV_ABI host_dma_addr(void *ctx, const void *cpu_addr)
     if (!st || !cpu_addr) {
         return (uint64_t)p;
     }
-    for (size_t i = 0; i < UDRV_MAX_DMA_MAPS; ++i) {
+    size_t limit = st->dma_map_high_water;
+    if (limit > UDRV_MAX_DMA_MAPS) {
+        limit = UDRV_MAX_DMA_MAPS;
+    }
+    for (size_t i = 0; i < limit; ++i) {
         if (!st->dma_maps[i].used) {
             continue;
         }
