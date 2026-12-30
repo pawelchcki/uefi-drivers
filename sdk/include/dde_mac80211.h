@@ -415,7 +415,7 @@ static inline enum dma_data_direction page_pool_get_dma_dir(struct page_pool *po
     return pool ? pool->dma_dir : DMA_FROM_DEVICE;
 }
 static inline dma_addr_t page_pool_get_dma_addr(struct page *page) {
-    return page ? (dma_addr_t)(uintptr_t)page_address(page) : 0;
+    return page ? dde_cpu_to_dma(page_address(page)) : 0;
 }
 static inline bool mtk_wed_get_rx_capa(struct mtk_wed_device *dev) { (void)dev; return false; }
 static inline int page_pool_ethtool_stats_get_count(void) { return 0; }
@@ -1362,7 +1362,7 @@ struct ieee80211_chanctx_conf {
     u8 rx_chains_static;
     u8 rx_chains_dynamic;
     bool radar_enabled;
-    u8 drv_priv[128] __aligned(8);
+    u8 drv_priv[1024] __aligned(8);
 };
 
 struct ieee80211_conf {
@@ -1540,7 +1540,7 @@ struct ieee80211_vif {
     struct ieee80211_vif_cfg cfg;
     struct ieee80211_bss_conf bss_conf;
     struct ieee80211_bss_conf __rcu *link_conf[IEEE80211_MLD_MAX_NUM_LINKS];
-    u8  drv_priv[512] __aligned(8);
+    u8  drv_priv[8192] __aligned(8);
 };
 
 static inline enum nl80211_iftype ieee80211_vif_type_p2p(const struct ieee80211_vif *vif) {
@@ -1629,7 +1629,7 @@ struct ieee80211_sta {
     struct ieee80211_link_sta deflink;
     struct ieee80211_link_sta __rcu *link[IEEE80211_MLD_MAX_NUM_LINKS];
     struct ieee80211_txq *txq[IEEE80211_NUM_TIDS + 1];
-    u8   drv_priv[512] __aligned(8);
+    u8   drv_priv[8192] __aligned(8);
 };
 
 #define link_sta_dereference_protected(sta, link_id) \
@@ -1756,9 +1756,7 @@ static inline void cfg80211_chandef_create(struct cfg80211_chan_def *chandef,
     chandef->center_freq1 = chan ? chan->center_freq : 0;
     chandef->width = (channel_type == NL80211_CHAN_NO_HT) ? NL80211_CHAN_WIDTH_20_NOHT : NL80211_CHAN_WIDTH_20;
 }
-static inline void ieee80211_scan_completed(struct ieee80211_hw *hw, struct cfg80211_scan_info *info) {
-    (void)hw; (void)info;
-}
+void ieee80211_scan_completed(struct ieee80211_hw *hw, struct cfg80211_scan_info *info);
 static inline void ieee80211_ready_on_channel(struct ieee80211_hw *hw) { (void)hw; }
 static inline void ieee80211_remain_on_channel_expired(struct ieee80211_hw *hw) { (void)hw; }
 static inline struct sk_buff *ieee80211_probereq_get(struct ieee80211_hw *hw, const u8 *src_addr,

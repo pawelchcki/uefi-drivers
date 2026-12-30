@@ -654,12 +654,20 @@ void put_page(struct page *page) {
     }
 }
 
-/* DMA (UEFI x86_64 identity-mapped physical == virtual) */
+/* DMA (translates CPU addresses through host IOMMU DeviceAddress when active) */
+dma_addr_t dde_cpu_to_dma(const void *ptr) {
+    if (!ptr) return 0;
+    if (g_ops && (g_ops->flags & DDE_HOST_FLAG_DMA_ADDR) && g_ops->dma_addr) {
+        return (dma_addr_t)g_ops->dma_addr(g_ops->ctx, ptr);
+    }
+    return (dma_addr_t)(uintptr_t)ptr;
+}
+
 void *dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle, gfp_t gfp) {
     (void)dev; (void)gfp;
     void *mem = alloc_pages_exact(size, GFP_KERNEL | __GFP_ZERO);
     if (!mem) return NULL;
-    if (dma_handle) *dma_handle = (dma_addr_t)(uintptr_t)mem;
+    if (dma_handle) *dma_handle = dde_cpu_to_dma(mem);
     wmb();
     return mem;
 }
@@ -672,7 +680,7 @@ void dma_free_coherent(struct device *dev, size_t size, void *cpu_addr, dma_addr
 dma_addr_t dma_map_single(struct device *dev, void *ptr, size_t size, enum dma_data_direction dir) {
     (void)dev; (void)size; (void)dir;
     wmb();
-    return (dma_addr_t)(uintptr_t)ptr;
+    return dde_cpu_to_dma(ptr);
 }
 
 void dma_unmap_single(struct device *dev, dma_addr_t addr, size_t size, enum dma_data_direction dir) {
@@ -683,7 +691,7 @@ void dma_unmap_single(struct device *dev, dma_addr_t addr, size_t size, enum dma
 dma_addr_t dma_map_page(struct device *dev, struct page *page, size_t offset, size_t size, enum dma_data_direction dir) {
     (void)dev; (void)size; (void)dir;
     wmb();
-    return (dma_addr_t)((uintptr_t)page_address(page) + offset);
+    return dde_cpu_to_dma((const u8 *)page_address(page) + offset);
 }
 
 void dma_unmap_page(struct device *dev, dma_addr_t addr, size_t size, enum dma_data_direction dir) {
@@ -703,6 +711,7 @@ unsigned long dde_jiffies(void) {
 
 void udelay(unsigned long usecs) {
     if (g_ops && g_ops->stall_us && usecs > 0) g_ops->stall_us(g_ops->ctx, usecs);
+    (void)dde_jiffies();
 }
 
 void mdelay(unsigned long msecs) {
@@ -799,10 +808,12 @@ bool cancel_delayed_work_sync(struct delayed_work *dwork) { return cancel_delaye
 void flush_scheduled_work(void) {
     int limit = 16;
     while (g_num_works > 0 && limit-- > 0) {
+        struct work_struct *batch[MAX_WORKS];
         int n = g_num_works;
+        memcpy(batch, g_works, (size_t)n * sizeof(batch[0]));
         g_num_works = 0;
         for (int i = 0; i < n; i++) {
-            struct work_struct *w = g_works[i];
+            struct work_struct *w = batch[i];
             if (w && w->pending && w->func) {
                 w->pending = false;
                 w->func(w);
@@ -1583,6 +1594,7 @@ static void poll_irqs_and_tasklets(void) {
 }
 
 static int32_t dde_poll_impl(void) {
+    static bool g_in_napi_poll = false;
     unsigned long now = dde_jiffies();
     for (int i = 0; i < g_num_timers; i++) {
         struct timer_list *t = g_timers[i];
@@ -1593,9 +1605,13 @@ static int32_t dde_poll_impl(void) {
     }
     flush_scheduled_work();
     poll_irqs_and_tasklets();
-    for (int i = 0; i < g_num_napis; i++) {
-        struct napi_struct *n = g_napis[i];
-        if (n && n->enabled && n->poll) n->poll(n, n->weight);
+    if (!g_in_napi_poll) {
+        g_in_napi_poll = true;
+        for (int i = 0; i < g_num_napis; i++) {
+            struct napi_struct *n = g_napis[i];
+            if (n && n->enabled && n->poll) n->poll(n, n->weight);
+        }
+        g_in_napi_poll = false;
     }
     if (!g_current_kthread) {
         for (int i = 0; i < g_num_kthreads; i++) {
@@ -1670,7 +1686,7 @@ static int bring_up_netdev(void) {
     if (!g_active_netdev || !g_active_netdev->netdev_ops || !g_active_netdev->netdev_ops->ndo_open) {
         return 0;
     }
-    g_active_netdev->flags |= IFF_UP;
+    g_active_netdev->flags |= IFF_UP | IFF_ALLMULTI;
     g_active_netdev->running = true;
     int rc = g_active_netdev->netdev_ops->ndo_open(g_active_netdev);
     if (rc != 0) {
@@ -1687,8 +1703,29 @@ static int bring_up_netdev(void) {
     return dde_post_probe_attach_sim80211(g_active_netdev->dev_addr);
 }
 
+static void unwind_active_device(void) {
+    if (dde_mac80211_has_hw()) dde_mac80211_close();
+    g_rx_interceptor = NULL;
+    if (g_active_netdev && g_active_netdev->running &&
+        g_active_netdev->netdev_ops && g_active_netdev->netdev_ops->ndo_stop) {
+        g_active_netdev->running = false;
+        g_active_netdev->flags &= ~IFF_UP;
+        g_active_netdev->netdev_ops->ndo_stop(g_active_netdev);
+    }
+    if (g_probed && g_active_drv && g_active_drv->remove) {
+        g_active_drv->remove(&g_active_pdev);
+        g_probed = false;
+    }
+    g_probed = false;
+    g_active_drv = NULL;
+    g_active_netdev = NULL;
+    g_num_timers = g_num_works = g_num_napis = g_num_tasklets = 0;
+    memset(g_irqs, 0, sizeof(g_irqs));
+}
+
 static int32_t dde_probe_pci_impl(const struct dde_pci_desc *desc) {
     if (!desc) return -EINVAL;
+    unwind_active_device();
     init_active_pdev(desc);
 
     for (int i = 0; i < g_num_pci_drivers; i++) {
@@ -1698,18 +1735,48 @@ static int32_t dde_probe_pci_impl(const struct dde_pci_desc *desc) {
 
         printk("dde: probing %04x:%04x with driver %s\n", desc->vendor, desc->device, drv->name ? drv->name : "?");
         int rc = drv->probe(&g_active_pdev, id);
-        if (rc != 0) { printk("dde: probe failed rc=%d\n", rc); return rc; }
+        if (rc != 0) {
+            printk("dde: probe failed rc=%d\n", rc);
+            unwind_active_device();
+            return rc;
+        }
         g_active_drv = drv;
         g_probed = true;
 
+        /* Drivers such as mt7921e defer firmware download and hw registration
+         * to async workqueue items queued during probe(). Drain scheduled work
+         * before checking for registered netdev / mac80211 hardware.
+         */
+        for (int p = 0; p < 500 && !g_active_netdev && !dde_mac80211_has_hw(); p++) {
+            dde_poll_impl();
+            if (g_active_netdev || dde_mac80211_has_hw()) break;
+            bool pending = (g_num_works > 0);
+            for (int t = 0; !pending && t < g_num_timers; t++) {
+                if (g_timers[t] && g_timers[t]->active) pending = true;
+            }
+            if (!pending) break;
+            udelay(1000);
+        }
+
         rc = bring_up_netdev();
-        if (rc != 0) return rc;
-        if (dde_mac80211_has_hw()) {
-            rc = dde_mac80211_open();
-            if (rc != 0) printk("dde: mac80211_open failed rc=%d\n", rc);
+        if (rc != 0) {
+            unwind_active_device();
             return rc;
         }
-        return g_active_netdev ? 0 : -ENODEV;
+        if (dde_mac80211_has_hw()) {
+            rc = dde_mac80211_open();
+            if (rc != 0) {
+                printk("dde: mac80211_open failed rc=%d\n", rc);
+                unwind_active_device();
+            }
+            return rc;
+        }
+        if (!g_active_netdev) {
+            printk("dde: probe finished without netdev or mac80211 hw\n");
+            unwind_active_device();
+            return -ENODEV;
+        }
+        return 0;
     }
     return -ENODEV;
 }
@@ -1732,24 +1799,11 @@ static int32_t dde_link_up_impl(void) {
 }
 
 static void dde_shutdown_impl(void) {
-    if (dde_mac80211_has_hw()) dde_mac80211_close();
-    g_rx_interceptor = NULL;
-    if (g_active_netdev && g_active_netdev->running &&
-        g_active_netdev->netdev_ops && g_active_netdev->netdev_ops->ndo_stop) {
-        g_active_netdev->running = false;
-        g_active_netdev->flags &= ~IFF_UP;
-        g_active_netdev->netdev_ops->ndo_stop(g_active_netdev);
-    }
-    if (g_probed && g_active_drv && g_active_drv->remove) {
-        g_active_drv->remove(&g_active_pdev);
-        g_probed = false;
-    }
+    unwind_active_device();
     for (const dde_exitcall_t *fn = __stop_dde_exitcalls; fn > __start_dde_exitcalls; ) {
         --fn;
         if (*fn) (*fn)();
     }
-    g_active_drv = NULL;
-    g_active_netdev = NULL;
 }
 
 __attribute__((visibility("default")))

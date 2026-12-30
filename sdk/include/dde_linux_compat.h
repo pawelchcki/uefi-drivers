@@ -1582,6 +1582,7 @@ struct scatterlist {
     unsigned long page_link;
     unsigned int  offset;
     unsigned int  length;
+    phys_addr_t   cpu_address;
     dma_addr_t    dma_address;
     unsigned int  dma_length;
 };
@@ -1606,7 +1607,8 @@ static inline void sg_set_page(struct scatterlist *sg, struct page *page, unsign
     sg_assign_page(sg, page);
     sg->offset = offset;
     sg->length = len;
-    sg->dma_address = (dma_addr_t)((uintptr_t)page_address(page) + offset);
+    sg->cpu_address = (phys_addr_t)((uintptr_t)page_address(page) + offset);
+    sg->dma_address = (dma_addr_t)sg->cpu_address;
     sg->dma_length = len;
 }
 static inline void sg_set_buf(struct scatterlist *sg, const void *buf, unsigned int buflen) {
@@ -1615,18 +1617,19 @@ static inline void sg_set_buf(struct scatterlist *sg, const void *buf, unsigned 
         unsigned int off = (unsigned int)((uintptr_t)buf - (uintptr_t)page_address(pg));
         sg_set_page(sg, pg, buflen, off);
     } else {
-        /* Fallback for kmalloc/stack buffers not in tracked pages: store raw pointer in dma_address */
+        /* Fallback for kmalloc/stack buffers not in tracked pages: preserve CPU address separately from DMA IOVA */
         sg->page_link = sg->page_link & SG_PAGE_LINK_MASK;
         sg->offset = (unsigned int)((uintptr_t)buf & (PAGE_SIZE - 1));
         sg->length = buflen;
+        sg->cpu_address = (phys_addr_t)(uintptr_t)buf;
         sg->dma_address = (dma_addr_t)(uintptr_t)buf;
         sg->dma_length = buflen;
     }
 }
 static inline phys_addr_t sg_phys(const struct scatterlist *sg) {
-    if (sg->dma_address) return (phys_addr_t)sg->dma_address;
     struct page *pg = sg_page(sg);
-    return pg ? (phys_addr_t)((uintptr_t)page_address(pg) + sg->offset) : 0;
+    if (pg) return (phys_addr_t)((uintptr_t)page_address(pg) + sg->offset);
+    return sg->cpu_address;
 }
 static inline void *sg_virt(const struct scatterlist *sg) {
     return (void *)(uintptr_t)sg_phys(sg);
@@ -2158,6 +2161,7 @@ static inline void *dma_pool_zalloc(struct dma_pool *pool, gfp_t mem_flags, dma_
 static inline void dma_pool_free(struct dma_pool *pool, void *vaddr, dma_addr_t dma) {
     if (pool) dma_free_coherent(pool->dev, pool->size, vaddr, dma);
 }
+dma_addr_t dde_cpu_to_dma(const void *ptr);
 dma_addr_t dma_map_single(struct device *dev, void *ptr, size_t size, enum dma_data_direction dir);
 void  dma_unmap_single(struct device *dev, dma_addr_t addr, size_t size, enum dma_data_direction dir);
 dma_addr_t dma_map_page(struct device *dev, struct page *page, size_t offset, size_t size, enum dma_data_direction dir);
@@ -2170,7 +2174,7 @@ static inline int dma_map_sgtable(struct device *dev, struct sg_table *sgt, enum
     (void)dev; (void)dir; (void)attrs;
     for (unsigned int i = 0; i < sgt->orig_nents; i++) {
         struct scatterlist *sg = &sgt->sgl[i];
-        sg->dma_address = (dma_addr_t)sg_phys(sg);
+        sg->dma_address = dde_cpu_to_dma((const void *)(uintptr_t)sg_phys(sg));
         sg->dma_length = sg->length;
     }
     sgt->nents = sgt->orig_nents;
@@ -3533,7 +3537,7 @@ struct sk_buff {
     bool               no_fcs;
     ktime_t            tstamp;
     atomic_t           users;
-    char               cb[48] __aligned(8);
+    char               cb[64] __aligned(8);
     struct skb_shared_info shinfo;
 };
 

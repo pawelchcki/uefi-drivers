@@ -244,17 +244,42 @@ typedef struct {
                                uint32_t Offset, UINTN Count, void *Buffer);
 } EFI_PCI_IO_PROTOCOL_CONFIG_ACCESS;
 
+typedef enum {
+    EfiPciIoOperationBusMasterRead = 0,
+    EfiPciIoOperationBusMasterWrite = 1,
+    EfiPciIoOperationBusMasterCommonBuffer = 2,
+    EfiPciIoOperationMaximum = 3
+} EFI_PCI_IO_PROTOCOL_OPERATION;
+
 struct _EFI_PCI_IO_PROTOCOL {
     void *_rsv0[6];
     EFI_PCI_IO_PROTOCOL_CONFIG_ACCESS Pci;
-    void *_rsv1[6];
+    void *CopyMem;
+    EFI_STATUS (EFIAPI *Map)(EFI_PCI_IO_PROTOCOL *This,
+                             EFI_PCI_IO_PROTOCOL_OPERATION Operation,
+                             void *HostAddress, UINTN *NumberOfBytes,
+                             EFI_PHYSICAL_ADDRESS *DeviceAddress,
+                             void **Mapping);
+    EFI_STATUS (EFIAPI *Unmap)(EFI_PCI_IO_PROTOCOL *This, void *Mapping);
+    EFI_STATUS (EFIAPI *AllocateBuffer)(EFI_PCI_IO_PROTOCOL *This,
+                                        EFI_ALLOCATE_TYPE Type,
+                                        EFI_MEMORY_TYPE MemoryType,
+                                        UINTN Pages, void **HostAddress,
+                                        uint64_t Attributes);
+    EFI_STATUS (EFIAPI *FreeBuffer)(EFI_PCI_IO_PROTOCOL *This,
+                                    UINTN Pages, void *HostAddress);
+    EFI_STATUS (EFIAPI *Flush)(EFI_PCI_IO_PROTOCOL *This);
     EFI_STATUS (EFIAPI *GetLocation)(EFI_PCI_IO_PROTOCOL *This,
                                      UINTN *SegmentNumber, UINTN *BusNumber,
                                      UINTN *DeviceNumber, UINTN *FunctionNumber);
     EFI_STATUS (EFIAPI *Attributes)(EFI_PCI_IO_PROTOCOL *This,
                                     EFI_PCI_IO_PROTOCOL_ATTRIBUTE_OPERATION Operation,
                                     uint64_t Attributes, uint64_t *Result);
-    void *_rsv2[4];
+    EFI_STATUS (EFIAPI *GetBarAttributes)(EFI_PCI_IO_PROTOCOL *This,
+                                          uint8_t BarIndex,
+                                          uint64_t *Supports,
+                                          void **Resources);
+    void *_rsv2[3];
 };
 
 /* EFI_SIMPLE_NETWORK_PROTOCOL */
