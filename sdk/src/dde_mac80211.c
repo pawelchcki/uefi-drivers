@@ -12,7 +12,10 @@ enum sta_state {
 static struct ieee80211_hw *g_hw = NULL;
 static struct ieee80211_vif g_vif;
 static struct ieee80211_sta g_ap_sta;
-static bool g_hw_started = false, g_sta_added = false;
+static struct ieee80211_chanctx_conf g_chanctx;
+static struct ieee80211_channel g_cur_chan_obj;
+static bool g_hw_started = false, g_sta_added = false, g_chanctx_added = false;
+static volatile bool g_hw_scan_done = false;
 
 static struct dde_wifi_bss g_scan_results[MAX_SCAN_BSS];
 static size_t g_scan_count = 0;
@@ -98,19 +101,65 @@ static void tx_80211_raw(const u8 *frame, size_t len, struct ieee80211_sta *sta)
     tx_80211_raw_key(frame, len, sta, NULL);
 }
 
+static void fill_channel(struct ieee80211_channel *ch, u8 channel) {
+    memset(ch, 0, sizeof(*ch));
+    ch->hw_value = channel;
+    ch->band = (channel <= 14) ? NL80211_BAND_2GHZ : NL80211_BAND_5GHZ;
+    ch->center_freq = (channel == 14) ? 2484u :
+                      (channel <= 14) ? (2407u + 5u * channel) : (5000u + 5u * channel);
+    ch->max_power = 20;
+}
+
 static void tune_channel(u8 channel) {
-    if (!g_hw || !g_hw->ops || !g_hw->ops->config) return;
+    if (!g_hw || !g_hw->ops) return;
     g_cur_channel = channel;
-    static struct ieee80211_channel ch;
-    memset(&ch, 0, sizeof(ch));
-    ch.hw_value = channel;
-    ch.band = (channel <= 14) ? NL80211_BAND_2GHZ : NL80211_BAND_5GHZ;
-    ch.center_freq = (channel == 14) ? 2484u :
-                     (channel <= 14) ? (2407u + 5u * channel) : (5000u + 5u * channel);
-    g_hw->conf.chandef.chan = &ch;
-    g_hw->conf.chandef.center_freq1 = ch.center_freq;
+    fill_channel(&g_cur_chan_obj, channel);
+    g_hw->conf.chandef.chan = &g_cur_chan_obj;
+    g_hw->conf.chandef.center_freq1 = g_cur_chan_obj.center_freq;
     g_hw->conf.chandef.width = NL80211_CHAN_WIDTH_20;
-    (void)g_hw->ops->config(g_hw, -1, IEEE80211_CONF_CHANGE_CHANNEL);
+    if (g_hw->ops->config) {
+        (void)g_hw->ops->config(g_hw, -1, IEEE80211_CONF_CHANGE_CHANNEL);
+    }
+}
+
+static void release_chanctx(void) {
+    if (!g_hw || !g_hw->ops || !g_chanctx_added) return;
+    if (g_hw->ops->unassign_vif_chanctx) {
+        g_hw->ops->unassign_vif_chanctx(g_hw, &g_vif, &g_vif.bss_conf, &g_chanctx);
+    }
+    if (g_hw->ops->remove_chanctx) {
+        g_hw->ops->remove_chanctx(g_hw, &g_chanctx);
+    }
+    g_vif.bss_conf.chanctx_conf = NULL;
+    g_chanctx_added = false;
+}
+
+static void setup_chanctx(u8 channel) {
+    release_chanctx();
+    fill_channel(&g_cur_chan_obj, channel);
+    memset(&g_chanctx, 0, sizeof(g_chanctx));
+    g_chanctx.def.chan = &g_cur_chan_obj;
+    g_chanctx.def.center_freq1 = g_cur_chan_obj.center_freq;
+    g_chanctx.def.width = NL80211_CHAN_WIDTH_20;
+    g_chanctx.min_def = g_chanctx.def;
+    g_chanctx.rx_chains_static = 2;
+    g_chanctx.rx_chains_dynamic = 2;
+    if (g_hw && g_hw->ops && g_hw->ops->add_chanctx && g_hw->ops->assign_vif_chanctx) {
+        if (g_hw->ops->add_chanctx(g_hw, &g_chanctx) == 0) {
+            g_vif.bss_conf.chanctx_conf = &g_chanctx;
+            if (g_hw->ops->assign_vif_chanctx(g_hw, &g_vif, &g_vif.bss_conf, &g_chanctx) == 0) {
+                g_chanctx_added = true;
+            } else {
+                g_vif.bss_conf.chanctx_conf = NULL;
+                if (g_hw->ops->remove_chanctx) g_hw->ops->remove_chanctx(g_hw, &g_chanctx);
+            }
+        }
+    }
+}
+
+void ieee80211_scan_completed(struct ieee80211_hw *hw, struct cfg80211_scan_info *info) {
+    (void)hw; (void)info;
+    g_hw_scan_done = true;
 }
 
 static bool poll_until(enum sta_state min_state, unsigned long timeout_ms) {
@@ -542,25 +591,57 @@ int32_t dde_mac80211_scan(struct dde_wifi_bss *out_bss, size_t max_bss) {
     if (!g_hw_started) return -ENODEV;
     g_scan_count = 0;
     static const u8 scan_channels[] = { 1, 6, 11, 36, 40, 44, 48, 149, 153, 157, 161 };
-    for (size_t c = 0; c < ARRAY_SIZE(scan_channels); c++) {
-        tune_channel(scan_channels[c]);
-        send_probe_req();
-        unsigned long start = dde_jiffies();
-        unsigned long mid = start + 110;
-        unsigned long until = start + 220;
-        bool second_probe = false;
-        while (time_before(dde_jiffies(), until)) {
-            if (!second_probe && time_after_eq(dde_jiffies(), mid)) {
-                second_probe = true;
-                send_probe_req();
-            }
-            dde_core_poll_once();
-            udelay(500);
+    if (g_hw->ops->hw_scan) {
+        static struct ieee80211_scan_request sreq;
+        static struct ieee80211_channel chs[ARRAY_SIZE(scan_channels)];
+        static struct cfg80211_ssid wildcard_ssid;
+        memset(&sreq, 0, sizeof(sreq));
+        memset(&wildcard_ssid, 0, sizeof(wildcard_ssid));
+        for (size_t c = 0; c < ARRAY_SIZE(scan_channels); c++) {
+            fill_channel(&chs[c], scan_channels[c]);
+            sreq.req.channels[c] = &chs[c];
         }
+        sreq.req.n_channels = ARRAY_SIZE(scan_channels);
+        sreq.req.ssids = &wildcard_ssid;
+        sreq.req.n_ssids = 1;
+        memset(sreq.req.bssid, 0xff, ETH_ALEN);
+        sreq.req.wiphy = g_hw->wiphy;
+        g_hw_scan_done = false;
+        int rc = g_hw->ops->hw_scan(g_hw, &g_vif, &sreq);
+        if (rc == 0) {
+            unsigned long until = dde_jiffies() + 6000;
+            while (!g_hw_scan_done && time_before(dde_jiffies(), until)) {
+                dde_core_poll_once();
+                udelay(500);
+            }
+            if (!g_hw_scan_done && g_hw->ops->cancel_hw_scan) {
+                g_hw->ops->cancel_hw_scan(g_hw, &g_vif);
+            }
+        }
+        printk("mac80211: hw_scan rc=%d done=%d bss=%u rx=%llu\n",
+               rc, g_hw_scan_done ? 1 : 0, (unsigned)g_scan_count,
+               (unsigned long long)g_stat_rx_frames);
+    } else {
+        for (size_t c = 0; c < ARRAY_SIZE(scan_channels); c++) {
+            tune_channel(scan_channels[c]);
+            send_probe_req();
+            unsigned long start = dde_jiffies();
+            unsigned long mid = start + 110;
+            unsigned long until = start + 220;
+            bool second_probe = false;
+            while (time_before(dde_jiffies(), until)) {
+                if (!second_probe && time_after_eq(dde_jiffies(), mid)) {
+                    second_probe = true;
+                    send_probe_req();
+                }
+                dde_core_poll_once();
+                udelay(500);
+            }
+        }
+        printk("mac80211: scan done bss=%u rx=%llu tx=%llu\n",
+               (unsigned)g_scan_count, (unsigned long long)g_stat_rx_frames,
+               (unsigned long long)g_stat_tx_frames);
     }
-    printk("mac80211: scan done bss=%u rx=%llu tx=%llu\n",
-           (unsigned)g_scan_count, (unsigned long long)g_stat_rx_frames,
-           (unsigned long long)g_stat_tx_frames);
     for (size_t i = 0; i < g_scan_count && i < 6; i++) {
         char sbuf[33];
         size_t sl = g_scan_results[i].ssid_len;
@@ -609,14 +690,34 @@ int32_t dde_mac80211_connect(const uint8_t *ssid, size_t ssid_len,
         dde_pbkdf2_sha1(pass, pass_len, ssid, ssid_len, 4096, g_pmk, 32);
     }
 
+    setup_chanctx(g_target_channel);
     tune_channel(g_target_channel);
+
+    struct ieee80211_prep_tx_info prep = { .duration = 3000 };
+    if (g_hw->ops->mgd_prepare_tx && g_chanctx_added) {
+        g_hw->ops->mgd_prepare_tx(g_hw, &g_vif, &prep);
+    }
+
     g_state = STA_AUTH_SENT;
     send_auth_req();
-    if (!poll_until(STA_AUTH_OK, 2000)) return -ETIMEDOUT;
+    if (!poll_until(STA_AUTH_OK, 2000)) {
+        if (g_hw->ops->mgd_complete_tx && g_chanctx_added) g_hw->ops->mgd_complete_tx(g_hw, &g_vif, &prep);
+        return -ETIMEDOUT;
+    }
 
     g_state = STA_ASSOC_SENT;
     send_assoc_req();
-    if (!poll_until(STA_ASSOC_OK, 2000)) return -ETIMEDOUT;
+    if (!poll_until(STA_ASSOC_OK, 2000)) {
+        if (g_hw->ops->mgd_complete_tx && g_chanctx_added) g_hw->ops->mgd_complete_tx(g_hw, &g_vif, &prep);
+        return -ETIMEDOUT;
+    }
+
+    memcpy(g_vif.bss_conf.bssid, g_target_bssid, 6);
+    memcpy(g_vif.cfg.ap_addr, g_target_bssid, 6);
+    g_vif.bss_conf.assoc = g_vif.cfg.assoc = true;
+    g_vif.bss_conf.aid = g_vif.cfg.aid = g_aid;
+    g_vif.bss_conf.beacon_int = 100;
+    g_vif.bss_conf.dtim_period = 3;
 
     memset(&g_ap_sta, 0, sizeof(g_ap_sta));
     memcpy(g_ap_sta.addr, g_target_bssid, 6);
@@ -628,13 +729,13 @@ int32_t dde_mac80211_connect(const uint8_t *ssid, size_t ssid_len,
     g_ap_sta.link[0] = &g_ap_sta.deflink;
     transition_ap_sta(true);
 
-    memcpy(g_vif.bss_conf.bssid, g_target_bssid, 6);
-    memcpy(g_vif.cfg.ap_addr, g_target_bssid, 6);
-    g_vif.bss_conf.assoc = g_vif.cfg.assoc = true;
-    g_vif.bss_conf.aid = g_vif.cfg.aid = g_aid;
     if (g_hw->ops->bss_info_changed) {
         g_hw->ops->bss_info_changed(g_hw, &g_vif, &g_vif.bss_conf,
                                     BSS_CHANGED_ASSOC | BSS_CHANGED_BSSID | BSS_CHANGED_QOS);
+    }
+    if (g_hw->ops->mgd_complete_tx && g_chanctx_added) {
+        prep.success = true;
+        g_hw->ops->mgd_complete_tx(g_hw, &g_vif, &prep);
     }
 
     if (g_target_security == DDE_WIFI_SEC_OPEN) { g_state = STA_CONNECTED; return 0; }
@@ -643,7 +744,10 @@ int32_t dde_mac80211_connect(const uint8_t *ssid, size_t ssid_len,
 }
 
 int32_t dde_mac80211_disconnect(void) {
-    if (g_hw && g_hw_started) transition_ap_sta(false);
+    if (g_hw && g_hw_started) {
+        transition_ap_sta(false);
+        release_chanctx();
+    }
     g_state = STA_IDLE;
     g_ptk_installed = g_gtk_installed = false;
     return 0;

@@ -1756,9 +1756,7 @@ static inline void cfg80211_chandef_create(struct cfg80211_chan_def *chandef,
     chandef->center_freq1 = chan ? chan->center_freq : 0;
     chandef->width = (channel_type == NL80211_CHAN_NO_HT) ? NL80211_CHAN_WIDTH_20_NOHT : NL80211_CHAN_WIDTH_20;
 }
-static inline void ieee80211_scan_completed(struct ieee80211_hw *hw, struct cfg80211_scan_info *info) {
-    (void)hw; (void)info;
-}
+void ieee80211_scan_completed(struct ieee80211_hw *hw, struct cfg80211_scan_info *info);
 static inline void ieee80211_ready_on_channel(struct ieee80211_hw *hw) { (void)hw; }
 static inline void ieee80211_remain_on_channel_expired(struct ieee80211_hw *hw) { (void)hw; }
 static inline struct sk_buff *ieee80211_probereq_get(struct ieee80211_hw *hw, const u8 *src_addr,
