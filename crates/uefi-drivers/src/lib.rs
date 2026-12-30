@@ -859,20 +859,31 @@ impl DdeFs {
 
     pub fn readlink(&mut self, path: &str) -> Result<alloc::string::String, i32> {
         let cpath = Self::path_cstr(path)?;
-        let mut buf = [0u8; 512];
-        let n = unsafe {
-            udrv_fs_readlink(
-                self.raw,
-                cpath.as_ptr().cast::<c_char>(),
-                buf.as_mut_ptr().cast::<c_char>(),
-                buf.len(),
-            )
-        };
-        if n < 0 {
-            return Err(n);
+        let mut cap = 512usize;
+        loop {
+            let mut buf = alloc::vec![0u8; cap];
+            let n = unsafe {
+                udrv_fs_readlink(
+                    self.raw,
+                    cpath.as_ptr().cast::<c_char>(),
+                    buf.as_mut_ptr().cast::<c_char>(),
+                    buf.len(),
+                )
+            };
+            if n == -36 && cap < 4096 {
+                cap *= 2;
+                continue;
+            }
+            if n < 0 {
+                return Err(n);
+            }
+            let len = (n as usize).min(cap.saturating_sub(1));
+            if len + 1 >= cap && cap < 4096 {
+                cap *= 2;
+                continue;
+            }
+            return Ok(alloc::string::String::from_utf8_lossy(&buf[..len]).into_owned());
         }
-        let len = (n as usize).min(buf.len());
-        Ok(alloc::string::String::from_utf8_lossy(&buf[..len]).into_owned())
     }
 
     /// Install a read-only `EFI_SIMPLE_FILE_SYSTEM_PROTOCOL` for this mounted

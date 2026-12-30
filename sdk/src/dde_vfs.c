@@ -1808,7 +1808,11 @@ int32_t dde_vfs_readlink(const char *path, char *out_buf, size_t buf_cap) {
         return (int32_t)PTR_ERR(link);
     }
     size_t len = strlen(link);
-    if (len >= buf_cap) len = buf_cap - 1u;
+    if (len >= buf_cap) {
+        do_delayed_call(&done);
+        dput(d);
+        return -ENAMETOOLONG;
+    }
     memcpy(out_buf, link, len);
     out_buf[len] = '\0';
     do_delayed_call(&done);

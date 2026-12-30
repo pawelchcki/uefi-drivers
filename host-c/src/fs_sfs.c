@@ -15,6 +15,7 @@ struct udrv_sfs_instance {
     EFI_BOOT_SERVICES              *bs;
     struct udrv_fs                 *fs;
     EFI_HANDLE                      handle;
+    size_t                          open_files;
 };
 
 struct udrv_sfs_file {
@@ -253,6 +254,7 @@ static struct udrv_sfs_file *alloc_sfs_file(struct udrv_sfs_instance *sfs,
     f->proto.Flush       = sfs_file_flush;
     f->sfs  = sfs;
     f->stat = *st;
+    sfs->open_files++;
     size_t plen = cstr_len(path);
     if (plen >= sizeof(f->path)) plen = sizeof(f->path) - 1u;
     memcpy(f->path, path, plen);
@@ -293,8 +295,13 @@ static EFI_STATUS EFIAPI sfs_file_open(EFI_FILE_PROTOCOL *This, EFI_FILE_PROTOCO
 static EFI_STATUS EFIAPI sfs_file_close(EFI_FILE_PROTOCOL *This)
 {
     struct udrv_sfs_file *self = (struct udrv_sfs_file *)This;
-    if (self && self->sfs && self->sfs->bs) {
-        self->sfs->bs->FreePool(self);
+    if (self && self->sfs) {
+        if (self->sfs->open_files > 0) {
+            self->sfs->open_files--;
+        }
+        if (self->sfs->bs) {
+            self->sfs->bs->FreePool(self);
+        }
     }
     return EFI_SUCCESS;
 }
@@ -504,6 +511,9 @@ int32_t udrv_sfs_uninstall_internal(void *instance)
     struct udrv_sfs_instance *inst = (struct udrv_sfs_instance *)instance;
     if (!inst) {
         return 0;
+    }
+    if (inst->open_files > 0) {
+        return -16; /* -EBUSY: file handles opened from this SFS instance are still live */
     }
     if (inst->bs && inst->bs->UninstallProtocolInterface && inst->handle) {
         EFI_STATUS rc = inst->bs->UninstallProtocolInterface(inst->handle, &g_sfs_guid, &inst->proto);
