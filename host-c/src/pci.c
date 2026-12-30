@@ -52,46 +52,43 @@ int32_t udrv_pci_enable_io_mem_bm(EFI_PCI_IO_PROTOCOL *pci)
     return 0;
 }
 
-static uint32_t pci_size_bar_reg(EFI_PCI_IO_PROTOCOL *pci, uint32_t reg, uint32_t orig)
+static void read_bars_readonly(EFI_BOOT_SERVICES *bs, EFI_PCI_IO_PROTOCOL *pci,
+                               struct udrv_pci_dev *info)
 {
-    udrv_pci_write_cfg(pci, reg, 4u, 0xFFFFFFFFu);
-    uint32_t mask = udrv_pci_read_cfg(pci, reg, 4u);
-    udrv_pci_write_cfg(pci, reg, 4u, orig);
-    return mask;
-}
-
-static void probe_bars(EFI_PCI_IO_PROTOCOL *pci, struct udrv_pci_dev *info)
-{
-    uint32_t orig_cmd = udrv_pci_read_cfg(pci, 0x04u, 2u);
-    udrv_pci_write_cfg(pci, 0x04u, 2u, orig_cmd & ~0x0003u);
-
     for (size_t i = 0; i < 6; ++i) {
-        uint32_t reg = 0x10u + (uint32_t)i * 4u;
-        uint32_t lo = udrv_pci_read_cfg(pci, reg, 4u);
-        if (lo == 0 || lo == 0xFFFFFFFFu) {
+        void *resources = NULL;
+        if (EFI_ERROR(pci->GetBarAttributes(pci, (uint8_t)i, NULL, &resources)) || !resources) {
             continue;
         }
-        uint32_t mask_lo = pci_size_bar_reg(pci, reg, lo);
-        if ((lo & 1u) != 0) {
-            info->bar_addr[i] = (uint64_t)(lo & ~0x3u);
-            info->bar_len[i] = (uint64_t)(((~(mask_lo & ~0x3u)) + 1u) & 0xFFFFu);
-            info->bar_flags[i] = UDRV_IORESOURCE_IO;
-        } else if (((lo >> 1) & 0x3u) == 2u && i + 1 < 6) {
-            uint32_t hi = udrv_pci_read_cfg(pci, reg + 4u, 4u);
-            uint32_t mask_hi = pci_size_bar_reg(pci, reg + 4u, hi);
-            uint64_t full_mask = ((uint64_t)mask_hi << 32) | (uint64_t)(mask_lo & ~0xFu);
-            info->bar_addr[i] = ((uint64_t)hi << 32) | (uint64_t)(lo & ~0xFu);
-            info->bar_len[i] = (~full_mask) + 1ULL;
-            info->bar_flags[i] = UDRV_IORESOURCE_MEM | UDRV_IORESOURCE_MEM_64;
-            ++i;
-        } else {
-            info->bar_addr[i] = (uint64_t)(lo & ~0xFu);
-            info->bar_len[i] = (uint64_t)((~(mask_lo & ~0xFu)) + 1u);
-            info->bar_flags[i] = UDRV_IORESOURCE_MEM;
+        const uint8_t *desc = (const uint8_t *)resources;
+        /* ACPI 2.0 QWord Address Space Descriptor (EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR). */
+        if (desc[0] == 0x8Au) {
+            uint8_t res_type = desc[3];
+            uint64_t addr = 0;
+            uint64_t len = 0;
+            memcpy(&addr, desc + 14, sizeof(addr));
+            memcpy(&len, desc + 38, sizeof(len));
+            if (len > 0) {
+                if (res_type == 1u) {
+                    info->bar_addr[i] = addr;
+                    info->bar_len[i] = len;
+                    info->bar_flags[i] = UDRV_IORESOURCE_IO;
+                } else if (res_type == 0u) {
+                    uint32_t lo = udrv_pci_read_cfg(pci, 0x10u + (uint32_t)i * 4u, 4u);
+                    int is_64 = ((lo >> 1) & 0x3u) == 2u;
+                    info->bar_addr[i] = addr;
+                    info->bar_len[i] = len;
+                    info->bar_flags[i] = is_64
+                        ? (UDRV_IORESOURCE_MEM | UDRV_IORESOURCE_MEM_64)
+                        : UDRV_IORESOURCE_MEM;
+                    if (is_64 && i + 1 < 6) {
+                        ++i;
+                    }
+                }
+            }
         }
+        bs->FreePool(resources);
     }
-
-    udrv_pci_write_cfg(pci, 0x04u, 2u, orig_cmd);
 }
 
 size_t udrv_pci_find(EFI_BOOT_SERVICES *bs, EFI_HANDLE image_handle,
@@ -143,7 +140,7 @@ size_t udrv_pci_find(EFI_BOOT_SERVICES *bs, EFI_HANDLE image_handle,
         info->devfn = (uint8_t)((((uint8_t)dev & 0x1Fu) << 3) | ((uint8_t)func & 0x7u));
         info->header_type = hdr_type;
         if (hdr_type == 0u) {
-            probe_bars(pci, info);
+            read_bars_readonly(bs, pci, info);
         }
     }
 

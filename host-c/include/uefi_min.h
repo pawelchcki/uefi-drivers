@@ -254,7 +254,11 @@ struct _EFI_PCI_IO_PROTOCOL {
     EFI_STATUS (EFIAPI *Attributes)(EFI_PCI_IO_PROTOCOL *This,
                                     EFI_PCI_IO_PROTOCOL_ATTRIBUTE_OPERATION Operation,
                                     uint64_t Attributes, uint64_t *Result);
-    void *_rsv2[4];
+    EFI_STATUS (EFIAPI *GetBarAttributes)(EFI_PCI_IO_PROTOCOL *This,
+                                          uint8_t BarIndex,
+                                          uint64_t *Supports,
+                                          void **Resources);
+    void *_rsv2[3];
 };
 
 /* EFI_SIMPLE_NETWORK_PROTOCOL */

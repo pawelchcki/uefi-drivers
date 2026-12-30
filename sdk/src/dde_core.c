@@ -1670,7 +1670,7 @@ static int bring_up_netdev(void) {
     if (!g_active_netdev || !g_active_netdev->netdev_ops || !g_active_netdev->netdev_ops->ndo_open) {
         return 0;
     }
-    g_active_netdev->flags |= IFF_UP;
+    g_active_netdev->flags |= IFF_UP | IFF_ALLMULTI;
     g_active_netdev->running = true;
     int rc = g_active_netdev->netdev_ops->ndo_open(g_active_netdev);
     if (rc != 0) {
