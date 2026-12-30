@@ -6,8 +6,19 @@
 #include "uefi_drivers.h"
 #include "elf_internal.h"
 
-#define UDRV_RX_RING_CAP  256u
-#define UDRV_RX_MAX_FRAME 4096u
+#define UDRV_RX_RING_CAP      256u
+#define UDRV_RX_MAX_FRAME     4096u
+#define UDRV_POOL_SLAB_MAGIC  0x5544534C55445256ULL
+#define UDRV_POOL_PAGES_MAGIC 0x5544504755445256ULL
+#define UDRV_POOL_BUCKETS     6u
+#define UDRV_POOL_SLAB_PAGES  64u
+#define UDRV_POOL_MAX_SLABS   128u
+
+struct udrv_pool_hdr {
+    uint64_t magic;
+    uint64_t meta;
+    void    *raw;
+};
 
 struct udrv_rx_slot {
     uint16_t len;
@@ -28,6 +39,9 @@ struct udrv_host_state {
     void                *fw_ctx;
     struct udrv_rx_ring *rx_ring;
     size_t               rx_ring_pages;
+    void                *pool_free[UDRV_POOL_BUCKETS];
+    void                *pool_slabs[UDRV_POOL_MAX_SLABS];
+    size_t               pool_slab_count;
     uint64_t             tsc_start;
     uint64_t             tsc_per_us;
     uint64_t             rx_count;
@@ -128,23 +142,76 @@ static void * UDRV_SYSV_ABI host_alloc_pool(void *ctx, size_t size, size_t align
     while (a < align && a < (1u << 20)) {
         a <<= 1;
     }
-    if (size > SIZE_MAX - a - sizeof(void *)) {
+    /* Allocate all driver pool memory (skbs, RX frags, DMA structs) below 4 GiB
+     * so 32-bit DMA controllers (e.g. MediaTek MT7921/MT7922 WFDMA) work on
+     * systems with >4 GiB RAM where UEFI AllocatePool returns high addresses.
+     */
+    if (a == 64u && size <= (4096u - 64u)) {
+        size_t b = 0;
+        size_t slot_sz = 128u;
+        while (b + 1u < UDRV_POOL_BUCKETS && size > (slot_sz - 64u)) {
+            b++;
+            slot_sz <<= 1;
+        }
+        if (!st->pool_free[b]) {
+            if (st->pool_slab_count >= UDRV_POOL_MAX_SLABS) {
+                return NULL;
+            }
+            uint8_t *slab = (uint8_t *)host_alloc_pages(ctx, UDRV_POOL_SLAB_PAGES);
+            if (!slab) {
+                return NULL;
+            }
+            st->pool_slabs[st->pool_slab_count++] = slab;
+            size_t slab_bytes = UDRV_POOL_SLAB_PAGES * 4096u;
+            for (size_t off = 0; off + slot_sz <= slab_bytes; off += slot_sz) {
+                void *slot = slab + off;
+                *(void **)slot = st->pool_free[b];
+                st->pool_free[b] = slot;
+            }
+        }
+        uint8_t *slot = (uint8_t *)st->pool_free[b];
+        st->pool_free[b] = *(void **)slot;
+        uint8_t *user = slot + 64u;
+        memset(user, 0, slot_sz - 64u);
+        struct udrv_pool_hdr *hdr = ((struct udrv_pool_hdr *)user) - 1;
+        hdr->magic = UDRV_POOL_SLAB_MAGIC;
+        hdr->meta = b;
+        hdr->raw = slot;
+        return user;
+    }
+
+    if (size > SIZE_MAX - a - sizeof(struct udrv_pool_hdr) - 4095u) {
         return NULL;
     }
-    void *raw = alloc_zeroed(st->bs, size + a + sizeof(void *));
+    size_t pages = (size + a + sizeof(struct udrv_pool_hdr) + 4095u) / 4096u;
+    void *raw = host_alloc_pages(ctx, pages);
     if (!raw) {
         return NULL;
     }
-    uintptr_t user = ((uintptr_t)raw + sizeof(void *) + (a - 1u)) & ~(uintptr_t)(a - 1u);
-    ((void **)user)[-1] = raw;
+    uintptr_t user = ((uintptr_t)raw + sizeof(struct udrv_pool_hdr) + (a - 1u)) & ~(uintptr_t)(a - 1u);
+    struct udrv_pool_hdr *hdr = ((struct udrv_pool_hdr *)user) - 1;
+    hdr->magic = UDRV_POOL_PAGES_MAGIC;
+    hdr->meta = pages;
+    hdr->raw = raw;
     return (void *)user;
 }
 
 static void UDRV_SYSV_ABI host_free_pool(void *ctx, void *ptr)
 {
     struct udrv_host_state *st = (struct udrv_host_state *)ctx;
-    if (st && ptr) {
-        st->bs->FreePool(((void **)ptr)[-1]);
+    if (!st || !ptr) {
+        return;
+    }
+    struct udrv_pool_hdr *hdr = ((struct udrv_pool_hdr *)ptr) - 1;
+    uint64_t magic = hdr->magic;
+    uint64_t meta = hdr->meta;
+    void *raw = hdr->raw;
+    hdr->magic = 0;
+    if (magic == UDRV_POOL_SLAB_MAGIC && raw && meta < UDRV_POOL_BUCKETS) {
+        *(void **)raw = st->pool_free[meta];
+        st->pool_free[meta] = raw;
+    } else if (magic == UDRV_POOL_PAGES_MAGIC && raw && meta > 0) {
+        st->bs->FreePages((EFI_PHYSICAL_ADDRESS)(uintptr_t)raw, (UINTN)meta);
     }
 }
 
@@ -259,6 +326,20 @@ static void teardown_module_inplace(struct udrv_module *mod)
         mod->state.bs->FreePages((EFI_PHYSICAL_ADDRESS)(uintptr_t)mod->state.rx_ring,
                                  mod->state.rx_ring_pages);
         mod->state.rx_ring = NULL;
+    }
+    if (mod->state.bs) {
+        for (size_t i = 0; i < mod->state.pool_slab_count; ++i) {
+            if (mod->state.pool_slabs[i]) {
+                mod->state.bs->FreePages(
+                    (EFI_PHYSICAL_ADDRESS)(uintptr_t)mod->state.pool_slabs[i],
+                    UDRV_POOL_SLAB_PAGES);
+                mod->state.pool_slabs[i] = NULL;
+            }
+        }
+        mod->state.pool_slab_count = 0;
+        for (size_t b = 0; b < UDRV_POOL_BUCKETS; ++b) {
+            mod->state.pool_free[b] = NULL;
+        }
     }
     udrv_elf_unload(&mod->elf);
 }
