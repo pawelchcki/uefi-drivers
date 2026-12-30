@@ -75,8 +75,11 @@ static void tx_80211_raw(const u8 *frame, size_t len, struct ieee80211_sta *sta)
     g_stat_tx_frames++;
 }
 
+static u8 g_cur_channel;
+
 static void tune_channel(u8 channel) {
     if (!g_hw || !g_hw->ops || !g_hw->ops->config) return;
+    g_cur_channel = channel;
     static struct ieee80211_channel ch;
     memset(&ch, 0, sizeof(ch));
     ch.hw_value = channel;
@@ -270,14 +273,15 @@ static void handle_eapol_rx(const u8 *eapol, size_t len) {
 /* ---- RX frame parser ---- */
 
 static void record_bss(const u8 *bssid, const u8 *ies, size_t ies_len, s8 rssi) {
-    u8 ssid[32], ssid_len = 0, channel = 1, security = DDE_WIFI_SEC_OPEN;
+    u8 ssid[32], ssid_len = 0, channel = g_cur_channel ? g_cur_channel : 1,
+       security = DDE_WIFI_SEC_OPEN;
 
     for (size_t off = 0; off + 2 <= ies_len; ) {
         u8 eid = ies[off], elen = ies[off + 1];
         if (off + 2 + elen > ies_len) break;
         const u8 *val = ies + off + 2;
         if (eid == WLAN_EID_SSID && elen <= 32) { ssid_len = elen; memcpy(ssid, val, elen); }
-        else if (eid == WLAN_EID_DS_PARAMS && elen >= 1) channel = val[0];
+        else if ((eid == WLAN_EID_DS_PARAMS || eid == 61u) && elen >= 1) channel = val[0];
         else if (eid == WLAN_EID_RSN && elen >= 2) security = DDE_WIFI_SEC_WPA2;
         off += 2 + elen;
     }
@@ -516,27 +520,32 @@ int32_t dde_mac80211_scan(struct dde_wifi_bss *out_bss, size_t max_bss) {
 int32_t dde_mac80211_connect(const uint8_t *ssid, size_t ssid_len,
                              const uint8_t *pass, size_t pass_len) {
     if (!g_hw_started || !ssid || ssid_len == 0 || ssid_len > 32) return -EINVAL;
+    const u8 required_sec = (pass && pass_len > 0) ? DDE_WIFI_SEC_WPA2 : DDE_WIFI_SEC_OPEN;
+    if (required_sec == DDE_WIFI_SEC_WPA2 && (pass_len < 8 || pass_len > 63)) return -EINVAL;
     if (g_scan_count == 0) (void)dde_mac80211_scan(NULL, 0);
 
     const struct dde_wifi_bss *found = NULL;
     for (size_t i = 0; i < g_scan_count; i++) {
         if (g_scan_results[i].ssid_len == ssid_len &&
-            memcmp(g_scan_results[i].ssid, ssid, ssid_len) == 0) {
+            memcmp(g_scan_results[i].ssid, ssid, ssid_len) == 0 &&
+            g_scan_results[i].security == required_sec) {
             found = &g_scan_results[i];
             break;
         }
     }
-    if (!found) { printk("mac80211: target SSID not found in scan\n"); return -ENOENT; }
+    if (!found) {
+        printk("mac80211: target SSID with required security not found in scan\n");
+        return -ENOENT;
+    }
 
     memcpy(g_target_bssid, found->bssid, 6);
     memcpy(g_target_ssid, ssid, ssid_len);
     g_target_ssid_len = ssid_len;
     g_target_channel = found->channel;
-    g_target_security = found->security;
+    g_target_security = required_sec;
     g_ptk_installed = g_gtk_installed = g_hw_crypto = false;
 
     if (g_target_security == DDE_WIFI_SEC_WPA2) {
-        if (!pass || pass_len < 8 || pass_len > 63) return -EINVAL;
         printk("mac80211: deriving WPA2 PMK (PBKDF2-HMAC-SHA1 4096)...\n");
         dde_pbkdf2_sha1(pass, pass_len, ssid, ssid_len, 4096, g_pmk, 32);
     }
@@ -569,7 +578,7 @@ int32_t dde_mac80211_connect(const uint8_t *ssid, size_t ssid_len,
 
     if (g_target_security == DDE_WIFI_SEC_OPEN) { g_state = STA_CONNECTED; return 0; }
     if (g_state == STA_ASSOC_OK) g_state = STA_EAPOL_WAIT_M1;
-    return poll_until(STA_CONNECTED, 5000) ? 0 : -EACCES;
+    return (poll_until(STA_CONNECTED, 5000) && g_ptk_installed) ? 0 : -EACCES;
 }
 
 int32_t dde_mac80211_disconnect(void) {
