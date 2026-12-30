@@ -71,7 +71,8 @@ jobs:
       - name: Install toolchain, CMake & QEMU/OVMF
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake gcc clang lld binutils make qemu-system-x86 ovmf curl xz-utils python3
+          sudo apt-get install -y cmake gcc clang lld binutils make qemu-system-x86 ovmf curl xz-utils python3 \
+            exfatprogs squashfs-tools ntfs-3g e2fsprogs btrfs-progs xfsprogs
           sudo chmod 666 /dev/kvm 2>/dev/null || true
 
       - name: Install Rust UEFI target
@@ -90,7 +91,7 @@ jobs:
           curl -fsSL "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${LINUX_VERSION}.tar.xz" \
             | tar -xJ -C /tmp
 
-      - name: Configure & build QEMU drivers (8 Ethernet + sim80211) + C lwIP & Rust smoltcp
+      - name: Configure & build QEMU drivers (8 Ethernet + sim80211 + 6 Filesystems) + C & Rust
         run: |
           cmake -S . -B build \
             -DUEFI_DRIVERS_LINUX_SRC=/tmp/linux-${LINUX_VERSION} \
@@ -99,7 +100,7 @@ jobs:
             -DUEFI_DRIVERS_COFF_CC=clang
           cmake --build build -j"$(nproc)"
 
-      - name: Run symmetric QEMU OVMF tests (all 8 NICs, native SNP & WPA2-PSK/AES-CCMP)
+      - name: Run symmetric QEMU OVMF tests (8 NICs, native SNP, WPA2 Wi-Fi & 6 Linux Filesystems)
         run: |
           ctest --test-dir build -j2 --output-on-failure
 
@@ -115,7 +116,8 @@ jobs:
       - name: Install toolchain, CMake & QEMU/OVMF
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake gcc clang lld binutils make qemu-system-x86 ovmf curl xz-utils python3
+          sudo apt-get install -y cmake gcc clang lld binutils make qemu-system-x86 ovmf curl xz-utils python3 \
+            exfatprogs squashfs-tools ntfs-3g e2fsprogs btrfs-progs xfsprogs
           sudo chmod 666 /dev/kvm 2>/dev/null || true
 
       - name: Cache upstream Linux ${{ env.LINUX_VERSION }} source
