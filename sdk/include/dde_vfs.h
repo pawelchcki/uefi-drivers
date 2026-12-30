@@ -148,6 +148,7 @@ struct shrink_control {
 struct shrinker {
     unsigned long (*count_objects)(struct shrinker *, struct shrink_control *sc);
     unsigned long (*scan_objects)(struct shrinker *, struct shrink_control *sc);
+    long batch;
     int seeks;
     void *private_data;
 };
@@ -950,6 +951,7 @@ struct folio {
             unsigned long index;
             atomic_t _refcount;
             struct page_pool *pp;
+            struct list_head lru;
         };
         struct page page;
     };
@@ -971,14 +973,17 @@ static inline struct buffer_head *folio_buffers(struct folio *f) {
 #define offset_in_folio(folio, p) ((size_t)((uintptr_t)(p) & (folio_size(folio) - 1u)))
 static inline void folio_attach_private(struct folio *f, void *data) {
     if (!f) return;
+    get_page(&f->page);
     f->page.private = (unsigned long)data;
     f->page.flags |= (1UL << PG_private);
 }
 static inline void *folio_detach_private(struct folio *f) {
     if (!f) return NULL;
     void *d = (void *)f->page.private;
+    bool had_priv = (f->page.flags & (1UL << PG_private)) != 0;
     f->page.private = 0;
     f->page.flags &= ~(1UL << PG_private);
+    if (had_priv) put_page(&f->page);
     return d;
 }
 static inline bool folio_test_uptodate(const struct folio *f) { return f && (f->page.flags & (1UL << PG_uptodate)); }
@@ -1170,7 +1175,7 @@ static inline struct file *bdev_file_open_by_dev(dev_t dev, unsigned int mode, v
     (void)dev; (void)mode; (void)holder; (void)ops; return ERR_PTR(-EOPNOTSUPP);
 }
 static inline void bdev_fput(struct file *file) { (void)file; }
-static inline struct block_device *file_bdev(struct file *file) { (void)file; return NULL; }
+static inline struct block_device *file_bdev(struct file *file);
 static inline int set_blocksize(struct file *file, int size) { (void)file; (void)size; return 0; }
 static inline unsigned int bdev_dma_alignment(const struct block_device *bdev) { (void)bdev; return 511u; }
 static inline bool bdev_can_atomic_write(const struct block_device *bdev) { (void)bdev; return false; }
@@ -1252,7 +1257,7 @@ struct bvec_iter {
     unsigned int bi_bvec_done;
 };
 
-struct bio_set { int dummy; };
+struct bio_set { unsigned int front_pad; };
 
 struct bio {
     struct bio *bi_next;
@@ -1268,6 +1273,7 @@ struct bio {
     unsigned short bi_max_vecs;
     struct bio_vec *bi_io_vec;
     atomic_t __bi_cnt;
+    struct bio_set *bi_pool;
     struct bio_vec bi_inline_vecs[];
 };
 
@@ -1545,7 +1551,9 @@ struct address_space_operations {
     ssize_t (*direct_IO)(struct kiocb *, struct iov_iter *iter);
     int (*is_partially_uptodate)(struct folio *, size_t from, size_t count);
     int (*error_remove_folio)(struct address_space *, struct folio *);
+    int (*launder_folio)(struct folio *);
     int (*swap_activate)(void *, struct file *, sector_t *);
+    void (*swap_deactivate)(struct file *);
 };
 static inline int buffer_migrate_folio(struct address_space *m, struct folio *dst, struct folio *src, int mode) {
     (void)m; (void)dst; (void)src; (void)mode; return -EOPNOTSUPP;
@@ -1558,6 +1566,20 @@ static inline int block_is_partially_uptodate(struct folio *f, size_t from, size
 }
 static inline bool noop_dirty_folio(struct address_space *m, struct folio *f) { (void)m; (void)f; return false; }
 
+struct dde_xa_item {
+    unsigned long index;
+    void *entry;
+    unsigned int marks;
+};
+
+struct xarray {
+    spinlock_t xa_lock;
+    gfp_t xa_flags;
+    struct dde_xa_item *items;
+    size_t count;
+    size_t cap;
+};
+
 struct address_space {
     struct inode *host;
     unsigned long flags;
@@ -1567,7 +1589,9 @@ struct address_space {
     pgoff_t writeback_index;
     errseq_t wb_err;
     struct rw_semaphore invalidate_lock;
+    spinlock_t i_private_lock;
     struct list_head i_private_list;
+    struct xarray i_pages;
 };
 
 #define FOP_BUFFER_RASYNC      (1u << 0)
@@ -1603,6 +1627,8 @@ struct file_operations {
     long (*fallocate)(struct file *, int mode, loff_t offset, loff_t len);
     ssize_t (*splice_read)(struct file *, loff_t *, struct pipe_inode_info *, size_t, unsigned int);
     ssize_t (*splice_write)(struct pipe_inode_info *, struct file *, loff_t *, size_t, unsigned int);
+    loff_t (*remap_file_range)(struct file *, loff_t, struct file *, loff_t, loff_t, unsigned int);
+    int (*uring_cmd)(void *, unsigned int);
 };
 
 struct inode_operations {
@@ -1629,6 +1655,7 @@ struct inode_operations {
     struct posix_acl *(*get_acl)(struct mnt_idmap *, struct dentry *, int);
     int (*set_acl)(struct mnt_idmap *, struct dentry *, struct posix_acl *, int);
     int (*tmpfile)(struct mnt_idmap *, struct inode *, struct file *, umode_t);
+    int (*update_time)(struct inode *, int);
 };
 
 struct super_operations {
@@ -1649,6 +1676,9 @@ struct super_operations {
     int (*remount_fs)(struct super_block *, int *, char *);
     void (*umount_begin)(struct super_block *);
     int (*show_options)(struct seq_file *, struct dentry *);
+    int (*show_devname)(struct seq_file *, struct dentry *);
+    long (*nr_cached_objects)(struct super_block *, struct shrink_control *);
+    long (*free_cached_objects)(struct super_block *, struct shrink_control *);
     void (*shutdown)(struct super_block *);
 };
 
@@ -1727,6 +1757,7 @@ struct inode {
     struct address_space i_data;
     struct list_head i_sb_list;
     struct list_head i_io_list;
+    struct hlist_head i_dentry;
     struct hlist_node i_hash;
     void *i_private;
     const char *i_link;
@@ -1744,8 +1775,13 @@ struct file {
     struct address_space *f_mapping;
     struct file_ra_state f_ra;
     void *private_data;
+    errseq_t f_wb_err;
     u64 f_version;
 };
+
+static inline struct block_device *file_bdev(struct file *file) {
+    return file ? (struct block_device *)file->private_data : NULL;
+}
 
 struct sb_writers {
     int frozen;
@@ -1788,6 +1824,7 @@ struct super_block {
     uuid_t s_uuid;
     struct list_head s_inodes;
     struct user_namespace *s_user_ns;
+    struct shrinker *s_shrink;
     int s_max_links;
 };
 
@@ -2357,6 +2394,7 @@ struct kstat {
     u32 atomic_write_unit_min;
     u32 atomic_write_unit_max;
     u32 atomic_write_segments_max;
+    u64 subvol;
 };
 #define STATX_BASIC_STATS 0x000007ffu
 #define STATX_BTIME       0x00000800u
@@ -2869,5 +2907,9 @@ int32_t     dde_vfs_readdir(const char *path, struct dde_fs_dirent *out_entries,
                             size_t max_entries, size_t offset);
 int64_t     dde_vfs_read(const char *path, uint64_t offset, void *buf, size_t len);
 int32_t     dde_vfs_readlink(const char *path, char *out_buf, size_t buf_cap);
+
+#ifdef DDE_BTRFS_MODULE
+#include "dde_btrfs_compat.h"
+#endif
 
 #endif /* UEFI_DRIVERS_DDE_VFS_H */
