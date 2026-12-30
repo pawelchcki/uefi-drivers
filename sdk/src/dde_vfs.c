@@ -230,6 +230,7 @@ static struct super_block      *g_sb = NULL;
 static struct block_device      g_bdev;
 static struct gendisk           g_gendisk;
 static struct inode             g_bdev_inode;
+static struct file              g_bdev_file;
 
 /* ---- Buffer head LRU cache (avoids redundant UEFI BlockIo reads) ---- */
 #define DDE_BH_CACHE_SIZE 128u
@@ -495,6 +496,86 @@ void bio_trim(struct bio *bio, sector_t offset, sector_t size) {
     bio->bi_vcnt = out;
 }
 
+void bio_add_virt_nofail(struct bio *bio, void *vaddr, unsigned int len) {
+    if (!bio || !vaddr || len == 0 || bio->bi_vcnt >= bio->bi_max_vecs) return;
+    struct bio_vec *bv = &bio->bi_io_vec[bio->bi_vcnt++];
+    bv->bv_page = NULL;
+    bv->bv_virt = vaddr;
+    bv->bv_len = len;
+    bv->bv_offset = 0;
+    bio->bi_iter.bi_size += len;
+}
+
+void bio_add_vmalloc(struct bio *bio, void *vaddr, unsigned int len) {
+    bio_add_virt_nofail(bio, vaddr, len);
+}
+
+unsigned int bio_add_vmalloc_chunk(struct bio *bio, void *vaddr, unsigned int len) {
+    if (!bio || !vaddr || len == 0 || bio->bi_vcnt >= bio->bi_max_vecs) return 0;
+    bio_add_virt_nofail(bio, vaddr, len);
+    return len;
+}
+
+struct bio *bio_split(struct bio *bio, int sectors, gfp_t gfp, struct bio_set *bs) {
+    if (!bio || sectors <= 0) return NULL;
+    u64 split_bytes = (u64)sectors << SECTOR_SHIFT;
+    struct bio *split = bio_alloc_bioset(bio->bi_bdev, bio->bi_vcnt ? bio->bi_vcnt : 1,
+                                         bio->bi_opf, gfp, bs);
+    if (!split) return NULL;
+    split->bi_iter.bi_sector = bio->bi_iter.bi_sector;
+    u64 rem = split_bytes;
+    unsigned short out = 0;
+    for (unsigned short i = 0; i < bio->bi_vcnt; i++) {
+        struct bio_vec bv = bio->bi_io_vec[i];
+        if (rem > 0) {
+            if (bv.bv_len <= rem) {
+                split->bi_io_vec[split->bi_vcnt++] = bv;
+                split->bi_iter.bi_size += bv.bv_len;
+                rem -= bv.bv_len;
+                continue;
+            } else {
+                struct bio_vec head = bv;
+                head.bv_len = (unsigned int)rem;
+                split->bi_io_vec[split->bi_vcnt++] = head;
+                split->bi_iter.bi_size += head.bv_len;
+                bv.bv_offset += (unsigned int)rem;
+                bv.bv_len -= (unsigned int)rem;
+                rem = 0;
+            }
+        }
+        bio->bi_io_vec[out++] = bv;
+    }
+    bio->bi_vcnt = out;
+    bio->bi_iter.bi_sector += (sector_t)sectors;
+    if (bio->bi_iter.bi_size >= split->bi_iter.bi_size)
+        bio->bi_iter.bi_size -= split->bi_iter.bi_size;
+    else
+        bio->bi_iter.bi_size = 0;
+    return split;
+}
+
+static void dde_bio_chain_endio(struct bio *bio) {
+    struct bio *parent = (struct bio *)bio->bi_private;
+    if (parent && bio->bi_status != BLK_STS_OK && parent->bi_status == BLK_STS_OK) {
+        parent->bi_status = bio->bi_status;
+    }
+    bio_put(bio);
+}
+
+void bio_chain(struct bio *bio, struct bio *parent) {
+    if (!bio || !parent) return;
+    bio->bi_private = parent;
+    bio->bi_end_io = dde_bio_chain_endio;
+}
+
+int bdev_rw_virt(struct block_device *bdev, sector_t sector, void *data,
+                 unsigned int len, blk_opf_t opf) {
+    (void)bdev;
+    if ((opf & REQ_OP_MASK) != REQ_OP_READ) return -EROFS;
+    if (!data || len == 0) return 0;
+    return dde_host_block_read((u64)sector << SECTOR_SHIFT, data, len);
+}
+
 void submit_bio(struct bio *bio) {
     if (!bio) return;
     u32 op = bio->bi_opf & REQ_OP_MASK;
@@ -504,18 +585,23 @@ void submit_bio(struct bio *bio) {
         return;
     }
     u64 off = (u64)bio->bi_iter.bi_sector << SECTOR_SHIFT;
-    blk_status_t st = BLK_STS_OK;
-    for (unsigned short i = 0; i < bio->bi_vcnt; i++) {
-        struct bio_vec *bv = &bio->bi_io_vec[i];
-        u8 *dst = (u8 *)page_address(bv->bv_page) + bv->bv_offset;
-        if (dde_host_block_read(off, dst, bv->bv_len) != 0) {
-            st = BLK_STS_IOERR;
-            break;
+    blk_status_t st = bio->bi_status;
+    if (st == BLK_STS_OK) {
+        for (unsigned short i = 0; i < bio->bi_vcnt; i++) {
+            struct bio_vec *bv = &bio->bi_io_vec[i];
+            u8 *dst = bv->bv_virt
+                ? ((u8 *)bv->bv_virt + bv->bv_offset)
+                : ((u8 *)page_address(bv->bv_page) + bv->bv_offset);
+            if (dde_host_block_read(off, dst, bv->bv_len) != 0) {
+                st = BLK_STS_IOERR;
+                break;
+            }
+            off += bv->bv_len;
         }
-        off += bv->bv_len;
     }
     bio->bi_status = st;
     if (bio->bi_end_io) bio->bi_end_io(bio);
+    flush_scheduled_work();
 }
 
 int submit_bio_wait(struct bio *bio) {
@@ -1306,6 +1392,7 @@ int get_tree_bdev_flags(struct fs_context *fc,
 
     memset(&g_bdev, 0, sizeof(g_bdev));
     memset(&g_gendisk, 0, sizeof(g_gendisk));
+    memset(&g_bdev_file, 0, sizeof(g_bdev_file));
     inode_init_once(&g_bdev_inode);
     memcpy(g_gendisk.disk_name, "uefi0", 6);
     g_bdev.bd_dev = 1;
@@ -1318,9 +1405,12 @@ int get_tree_bdev_flags(struct fs_context *fc,
     g_bdev.bd_read_only = true;
     g_bdev.bd_super = sb;
     g_bdev_inode.i_size = (loff_t)byte_size;
+    g_bdev_file.f_inode = &g_bdev_inode;
+    g_bdev_file.private_data = &g_bdev;
 
     sb->s_dev = g_bdev.bd_dev;
     sb->s_bdev = &g_bdev;
+    sb->s_bdev_file = &g_bdev_file;
     sb->s_bdi = &g_bdi;
     sb->s_fs_info = fc->s_fs_info;
     fc->s_fs_info = NULL;

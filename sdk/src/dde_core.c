@@ -389,6 +389,7 @@ int printk(const char *fmt, ...) {
  * Allocators (kmalloc / vmalloc / pages / DMA)
  * -------------------------------------------------------------------------- */
 struct dde_alloc_hdr {
+    void  *raw;
     size_t size;
     size_t magic;
 };
@@ -397,12 +398,19 @@ struct dde_alloc_hdr {
 void *kmalloc(size_t size, gfp_t flags) {
     if (!g_ops || !g_ops->alloc_pool) return NULL;
     if (size == 0) size = 16;
-    size_t total = size + sizeof(struct dde_alloc_hdr);
-    struct dde_alloc_hdr *hdr = (struct dde_alloc_hdr *)g_ops->alloc_pool(g_ops->ctx, total, 64);
-    if (!hdr) return NULL;
+    size_t align = 64;
+    if (size > 64 && size <= PAGE_SIZE && (size & (size - 1)) == 0) {
+        align = size;
+    }
+    size_t total = size + align + sizeof(struct dde_alloc_hdr);
+    void *raw = g_ops->alloc_pool(g_ops->ctx, total, align);
+    if (!raw) return NULL;
+    uintptr_t p_addr = ((uintptr_t)raw + sizeof(struct dde_alloc_hdr) + align - 1u) & ~(align - 1u);
+    void *p = (void *)p_addr;
+    struct dde_alloc_hdr *hdr = ((struct dde_alloc_hdr *)p) - 1;
+    hdr->raw = raw;
     hdr->size = size;
     hdr->magic = DDE_ALLOC_MAGIC;
-    void *p = (void *)(hdr + 1);
     if (flags & __GFP_ZERO) memset(p, 0, size);
     return p;
 }
@@ -427,8 +435,9 @@ void kfree(const void *ptr) {
     if (!ptr || !g_ops || !g_ops->free_pool) return;
     struct dde_alloc_hdr *hdr = ((struct dde_alloc_hdr *)ptr) - 1;
     if (hdr->magic == DDE_ALLOC_MAGIC) {
+        void *raw = hdr->raw;
         hdr->magic = 0;
-        g_ops->free_pool(g_ops->ctx, hdr);
+        g_ops->free_pool(g_ops->ctx, raw);
     }
 }
 

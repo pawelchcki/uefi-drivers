@@ -228,9 +228,22 @@ def build_fs_image(fs_type: str, tmp_dir: pathlib.Path, payload: bytes) -> tuple
         return img, True
 
     if fs_type == "xfs":
-        img.write_bytes(b"\x00" * (64 * 1024 * 1024))
+        with img.open("wb") as f:
+            f.truncate(320 * 1024 * 1024)
+        proto = tmp_dir / "xfs.proto"
+        proto.write_text(
+            "/\n"
+            "0 0\n"
+            "d--755 0 0\n"
+            f"hello.txt ---644 0 0 {src_dir / 'hello.txt'}\n"
+            "subdir d--755 0 0\n"
+            f"payload.bin ---644 0 0 {src_dir / 'subdir' / 'payload.bin'}\n"
+            "$\n"
+            "link.txt l--777 0 0 subdir/payload.bin\n"
+            "$\n"
+        )
         subprocess.run(
-            ["mkfs.xfs", "-q", "-f", "-p", str(src_dir), "-L", "UEFITEST", str(img)],
+            ["mkfs.xfs", "-q", "-f", "-p", str(proto), "-L", "UEFITEST", str(img)],
             check=True,
         )
         return img, True
