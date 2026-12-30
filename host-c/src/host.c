@@ -24,12 +24,13 @@ struct udrv_pool_hdr {
 };
 
 struct udrv_dma_map {
-    void    *host;
-    size_t   pages;
-    void    *mapping;
-    uint8_t  used;
-    uint8_t  via_pci;
-    uint8_t  mapped;
+    void                *host;
+    EFI_PHYSICAL_ADDRESS dev;
+    size_t               pages;
+    void                *mapping;
+    uint8_t              used;
+    uint8_t              via_pci;
+    uint8_t              mapped;
 };
 
 struct udrv_rx_slot {
@@ -156,6 +157,7 @@ static void *alloc_dma_pages_raw(struct udrv_host_state *st, size_t pages)
     }
     void *ptr = NULL;
     void *mapping = NULL;
+    EFI_PHYSICAL_ADDRESS dev_addr = 0;
     uint8_t via_pci = 0;
     uint8_t mapped = 0;
 
@@ -166,7 +168,6 @@ static void *alloc_dma_pages_raw(struct udrv_host_state *st, size_t pages)
         if (!EFI_ERROR(arc) && ptr) {
             via_pci = 1;
             UINTN nbytes = (UINTN)(pages * 4096u);
-            EFI_PHYSICAL_ADDRESS dev_addr = 0;
             EFI_STATUS mrc = st->pci_io->Map(
                 st->pci_io, EfiPciIoOperationBusMasterCommonBuffer,
                 ptr, &nbytes, &dev_addr, &mapping);
@@ -175,10 +176,6 @@ static void *alloc_dma_pages_raw(struct udrv_host_state *st, size_t pages)
                 if (!st->dma_logged) {
                     st->dma_logged = 1;
                     log_dma_hex(st, "host: pci dma map ok",
-                                (uint64_t)(uintptr_t)ptr, (uint64_t)dev_addr,
-                                (uint64_t)pages);
-                } else if (dev_addr != (EFI_PHYSICAL_ADDRESS)(uintptr_t)ptr) {
-                    log_dma_hex(st, "host: pci dma remapped",
                                 (uint64_t)(uintptr_t)ptr, (uint64_t)dev_addr,
                                 (uint64_t)pages);
                 }
@@ -203,10 +200,14 @@ static void *alloc_dma_pages_raw(struct udrv_host_state *st, size_t pages)
         }
         ptr = (void *)(uintptr_t)addr;
     }
+    if (!mapped) {
+        dev_addr = (EFI_PHYSICAL_ADDRESS)(uintptr_t)ptr;
+    }
 
     for (size_t i = 0; i < UDRV_MAX_DMA_MAPS; ++i) {
         if (!st->dma_maps[i].used) {
             st->dma_maps[i].host = ptr;
+            st->dma_maps[i].dev = dev_addr;
             st->dma_maps[i].pages = pages;
             st->dma_maps[i].mapping = mapping;
             st->dma_maps[i].used = 1;
@@ -387,6 +388,26 @@ static void UDRV_SYSV_ABI host_free_pool(void *ctx, void *ptr)
     }
 }
 
+static uint64_t UDRV_SYSV_ABI host_dma_addr(void *ctx, const void *cpu_addr)
+{
+    struct udrv_host_state *st = (struct udrv_host_state *)ctx;
+    uintptr_t p = (uintptr_t)cpu_addr;
+    if (!st || !cpu_addr) {
+        return (uint64_t)p;
+    }
+    for (size_t i = 0; i < UDRV_MAX_DMA_MAPS; ++i) {
+        if (!st->dma_maps[i].used) {
+            continue;
+        }
+        uintptr_t base = (uintptr_t)st->dma_maps[i].host;
+        size_t len = st->dma_maps[i].pages * 4096u;
+        if (p >= base && p < base + len) {
+            return (uint64_t)(st->dma_maps[i].dev + (EFI_PHYSICAL_ADDRESS)(p - base));
+        }
+    }
+    return (uint64_t)p;
+}
+
 static uint64_t UDRV_SYSV_ABI host_time_us(void *ctx)
 {
     struct udrv_host_state *st = (struct udrv_host_state *)ctx;
@@ -547,6 +568,7 @@ static int init_module_inplace(struct udrv_module *mod,
 
     mod->ops = (struct dde_host_ops){
         .abi_version = UEFI_DRIVERS_ABI_VERSION,
+        .flags = DDE_HOST_FLAG_DMA_ADDR,
         .ctx = &mod->state,
         .log = host_log,
         .alloc_pages = host_alloc_pages,
@@ -560,6 +582,7 @@ static int init_module_inplace(struct udrv_module *mod,
         .pci_enable_io_mem_bm = host_pci_enable,
         .rx_packet = host_rx_packet,
         .read_firmware = host_read_firmware,
+        .dma_addr = host_dma_addr,
     };
 
     dde_entry_fn entry = (dde_entry_fn)mod->elf.entry_addr;

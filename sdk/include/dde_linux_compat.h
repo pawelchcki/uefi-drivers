@@ -2158,6 +2158,7 @@ static inline void *dma_pool_zalloc(struct dma_pool *pool, gfp_t mem_flags, dma_
 static inline void dma_pool_free(struct dma_pool *pool, void *vaddr, dma_addr_t dma) {
     if (pool) dma_free_coherent(pool->dev, pool->size, vaddr, dma);
 }
+dma_addr_t dde_cpu_to_dma(const void *ptr);
 dma_addr_t dma_map_single(struct device *dev, void *ptr, size_t size, enum dma_data_direction dir);
 void  dma_unmap_single(struct device *dev, dma_addr_t addr, size_t size, enum dma_data_direction dir);
 dma_addr_t dma_map_page(struct device *dev, struct page *page, size_t offset, size_t size, enum dma_data_direction dir);
@@ -2170,7 +2171,7 @@ static inline int dma_map_sgtable(struct device *dev, struct sg_table *sgt, enum
     (void)dev; (void)dir; (void)attrs;
     for (unsigned int i = 0; i < sgt->orig_nents; i++) {
         struct scatterlist *sg = &sgt->sgl[i];
-        sg->dma_address = (dma_addr_t)sg_phys(sg);
+        sg->dma_address = dde_cpu_to_dma((const void *)(uintptr_t)sg_phys(sg));
         sg->dma_length = sg->length;
     }
     sgt->nents = sgt->orig_nents;

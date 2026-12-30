@@ -415,7 +415,7 @@ static inline enum dma_data_direction page_pool_get_dma_dir(struct page_pool *po
     return pool ? pool->dma_dir : DMA_FROM_DEVICE;
 }
 static inline dma_addr_t page_pool_get_dma_addr(struct page *page) {
-    return page ? (dma_addr_t)(uintptr_t)page_address(page) : 0;
+    return page ? dde_cpu_to_dma(page_address(page)) : 0;
 }
 static inline bool mtk_wed_get_rx_capa(struct mtk_wed_device *dev) { (void)dev; return false; }
 static inline int page_pool_ethtool_stats_get_count(void) { return 0; }

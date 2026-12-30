@@ -654,12 +654,20 @@ void put_page(struct page *page) {
     }
 }
 
-/* DMA (UEFI x86_64 identity-mapped physical == virtual) */
+/* DMA (translates CPU addresses through host IOMMU DeviceAddress when active) */
+dma_addr_t dde_cpu_to_dma(const void *ptr) {
+    if (!ptr) return 0;
+    if (g_ops && (g_ops->flags & DDE_HOST_FLAG_DMA_ADDR) && g_ops->dma_addr) {
+        return (dma_addr_t)g_ops->dma_addr(g_ops->ctx, ptr);
+    }
+    return (dma_addr_t)(uintptr_t)ptr;
+}
+
 void *dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle, gfp_t gfp) {
     (void)dev; (void)gfp;
     void *mem = alloc_pages_exact(size, GFP_KERNEL | __GFP_ZERO);
     if (!mem) return NULL;
-    if (dma_handle) *dma_handle = (dma_addr_t)(uintptr_t)mem;
+    if (dma_handle) *dma_handle = dde_cpu_to_dma(mem);
     wmb();
     return mem;
 }
@@ -672,7 +680,7 @@ void dma_free_coherent(struct device *dev, size_t size, void *cpu_addr, dma_addr
 dma_addr_t dma_map_single(struct device *dev, void *ptr, size_t size, enum dma_data_direction dir) {
     (void)dev; (void)size; (void)dir;
     wmb();
-    return (dma_addr_t)(uintptr_t)ptr;
+    return dde_cpu_to_dma(ptr);
 }
 
 void dma_unmap_single(struct device *dev, dma_addr_t addr, size_t size, enum dma_data_direction dir) {
@@ -683,7 +691,7 @@ void dma_unmap_single(struct device *dev, dma_addr_t addr, size_t size, enum dma
 dma_addr_t dma_map_page(struct device *dev, struct page *page, size_t offset, size_t size, enum dma_data_direction dir) {
     (void)dev; (void)size; (void)dir;
     wmb();
-    return (dma_addr_t)((uintptr_t)page_address(page) + offset);
+    return dde_cpu_to_dma((const u8 *)page_address(page) + offset);
 }
 
 void dma_unmap_page(struct device *dev, dma_addr_t addr, size_t size, enum dma_data_direction dir) {

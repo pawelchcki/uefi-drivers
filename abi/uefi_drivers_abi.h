@@ -68,6 +68,8 @@ struct dde_pci_desc {
     uint32_t  bar_flags[6];
 };
 
+#define DDE_HOST_FLAG_DMA_ADDR (1u << 0)
+
 struct dde_host_ops {
     uint32_t abi_version;
     uint32_t flags;
@@ -88,6 +90,12 @@ struct dde_host_ops {
 
     void     (UDRV_SYSV_ABI *rx_packet)(void *ctx, const uint8_t *data, size_t len);
     int32_t  (UDRV_SYSV_ABI *read_firmware)(void *ctx, const char *name, uint8_t **out_data, size_t *out_len);
+
+    /* Optional (valid when flags & DDE_HOST_FLAG_DMA_ADDR): translate a host
+     * CPU pointer from alloc_pages/alloc_pool to the PCIe IOMMU DeviceAddress
+     * returned by EFI_PCI_IO_PROTOCOL.Map().
+     */
+    uint64_t (UDRV_SYSV_ABI *dma_addr)(void *ctx, const void *cpu_addr);
 };
 
 struct dde_driver_api {
