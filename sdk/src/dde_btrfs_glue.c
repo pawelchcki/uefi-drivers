@@ -658,8 +658,12 @@ struct vfsmount *vfs_create_mount(struct fs_context *fc) {
 
 struct dentry *mount_subtree(struct vfsmount *m, const char *name) {
     if (!m || !m->mnt_root) return ERR_PTR(-EINVAL);
-    (void)name;
-    struct dentry *root = dget(m->mnt_root);
+    struct dentry *root = NULL;
+    if (name && name[0]) {
+        root = dde_vfs_lookup_rel(m->mnt_root, name);
+    } else {
+        root = dget(m->mnt_root);
+    }
     mntput(m);
     return root;
 }

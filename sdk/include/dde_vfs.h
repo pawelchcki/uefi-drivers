@@ -2349,6 +2349,7 @@ struct dentry *d_splice_alias(struct inode *inode, struct dentry *dentry);
 void d_instantiate(struct dentry *dentry, struct inode *inode);
 void d_add(struct dentry *dentry, struct inode *inode);
 struct dentry *d_obtain_alias(struct inode *inode);
+struct dentry *dde_vfs_lookup_rel(struct dentry *base, const char *path);
 void dput(struct dentry *dentry);
 struct dentry *dget(struct dentry *dentry);
 void d_drop(struct dentry *dentry);

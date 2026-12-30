@@ -589,16 +589,27 @@ void submit_bio(struct bio *bio) {
     u64 off = (u64)bio->bi_iter.bi_sector << SECTOR_SHIFT;
     blk_status_t st = bio->bi_status;
     if (st == BLK_STS_OK) {
-        for (unsigned short i = 0; i < bio->bi_vcnt; i++) {
-            struct bio_vec *bv = &bio->bi_io_vec[i];
+        u32 rem = bio->bi_iter.bi_size;
+        unsigned int idx = bio->bi_iter.bi_idx;
+        unsigned int bvec_done = bio->bi_iter.bi_bvec_done;
+        while (rem > 0 && idx < bio->bi_vcnt) {
+            struct bio_vec *bv = &bio->bi_io_vec[idx++];
+            if (bvec_done >= bv->bv_len) {
+                bvec_done -= bv->bv_len;
+                continue;
+            }
+            unsigned int avail = bv->bv_len - bvec_done;
+            unsigned int take = rem < avail ? rem : avail;
             u8 *dst = bv->bv_virt
-                ? ((u8 *)bv->bv_virt + bv->bv_offset)
-                : ((u8 *)page_address(bv->bv_page) + bv->bv_offset);
-            if (dde_host_block_read(off, dst, bv->bv_len) != 0) {
+                ? ((u8 *)bv->bv_virt + bv->bv_offset + bvec_done)
+                : ((u8 *)page_address(bv->bv_page) + bv->bv_offset + bvec_done);
+            bvec_done = 0;
+            if (dde_host_block_read(off, dst, take) != 0) {
                 st = BLK_STS_IOERR;
                 break;
             }
-            off += bv->bv_len;
+            off += take;
+            rem -= take;
         }
     }
     bio->bi_status = st;
@@ -729,15 +740,11 @@ void iput(struct inode *inode) {
         list_del_init(&inode->i_sb_list);
     }
     if (inode->i_sb && inode->i_sb->s_op) {
-        if (inode->i_sb->s_op->evict_inode) inode->i_sb->s_op->evict_inode(inode);
-        if (inode->i_sb->s_op->destroy_inode) {
-            inode->i_sb->s_op->destroy_inode(inode);
-            return;
-        }
-        if (inode->i_sb->s_op->free_inode) {
-            inode->i_sb->s_op->free_inode(inode);
-            return;
-        }
+        const struct super_operations *ops = inode->i_sb->s_op;
+        if (ops->evict_inode) ops->evict_inode(inode);
+        if (ops->destroy_inode) ops->destroy_inode(inode);
+        if (ops->free_inode) ops->free_inode(inode);
+        if (ops->destroy_inode || ops->free_inode) return;
     }
     kfree(inode);
 }
@@ -1442,7 +1449,7 @@ int get_tree_bdev_flags(struct fs_context *fc,
         kfree(sb);
         return rc;
     }
-    fc->root = sb->s_root;
+    fc->root = dget(sb->s_root);
     g_sb = sb;
     return 0;
 }
@@ -1480,9 +1487,60 @@ static uint32_t dt_to_dde_type(unsigned dt) {
     return DDE_FS_TYPE_UNKNOWN;
 }
 
+static struct dentry *g_mount_root = NULL;
+
+struct dentry *dde_vfs_lookup_rel(struct dentry *base, const char *path) {
+    if (!base || !d_inode(base) || !path) return ERR_PTR(-EINVAL);
+    struct super_block *sb = base->d_sb ? base->d_sb : d_inode(base)->i_sb;
+    struct dentry *cur = dget(base);
+    const char *p = path;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *seg = p;
+        while (*p && *p != '/') p++;
+        size_t slen = (size_t)(p - seg);
+        if (slen == 1 && seg[0] == '.') continue;
+        if (slen == 2 && seg[0] == '.' && seg[1] == '.') {
+            if (cur != base && cur->d_parent) {
+                struct dentry *par = dget(cur->d_parent);
+                dput(cur);
+                cur = par;
+            }
+            continue;
+        }
+        struct inode *dir = d_inode(cur);
+        if (!dir || !S_ISDIR(dir->i_mode) || !dir->i_op || !dir->i_op->lookup) {
+            dput(cur);
+            return ERR_PTR(-ENOTDIR);
+        }
+        struct dentry *child = alloc_dentry(sb, cur, seg, slen);
+        if (!child) { dput(cur); return ERR_PTR(-ENOMEM); }
+        struct dentry *res = dir->i_op->lookup(dir, child, 0);
+        if (IS_ERR(res)) {
+            dput(child);
+            dput(cur);
+            return res;
+        }
+        if (res) {
+            dput(child);
+            child = res;
+        }
+        if (!d_inode(child)) {
+            dput(child);
+            dput(cur);
+            return ERR_PTR(-ENOENT);
+        }
+        dput(cur);
+        cur = child;
+    }
+    return cur;
+}
+
 static struct dentry *resolve_path_depth(const char *path, bool follow_last, int depth) {
-    if (!g_sb || !g_sb->s_root || !path || depth > 8) return ERR_PTR(-ELOOP);
-    struct dentry *cur = dget(g_sb->s_root);
+    struct dentry *root = g_mount_root ? g_mount_root : (g_sb ? g_sb->s_root : NULL);
+    if (!g_sb || !root || !path || depth > 8) return ERR_PTR(-ELOOP);
+    struct dentry *cur = dget(root);
     const char *p = path;
 
     while (*p) {
@@ -1498,9 +1556,11 @@ static struct dentry *resolve_path_depth(const char *path, bool follow_last, int
 
         if (slen == 1 && seg[0] == '.') continue;
         if (slen == 2 && seg[0] == '.' && seg[1] == '.') {
-            struct dentry *par = dget(cur->d_parent ? cur->d_parent : g_sb->s_root);
-            dput(cur);
-            cur = par;
+            if (cur != root && cur->d_parent) {
+                struct dentry *par = dget(cur->d_parent);
+                dput(cur);
+                cur = par;
+            }
             continue;
         }
 
@@ -1590,31 +1650,48 @@ int32_t dde_vfs_mount(uint32_t flags) {
     fc.purpose = FS_CONTEXT_FOR_MOUNT;
 
     int rc = -EOPNOTSUPP;
+    struct dentry *mounted_root = NULL;
     if (g_fs_type->init_fs_context) {
         rc = g_fs_type->init_fs_context(&fc);
         if (rc == 0 && fc.ops && fc.ops->get_tree) {
             rc = fc.ops->get_tree(&fc);
         }
-        if (rc == 0 && !g_sb && fc.root && fc.root->d_sb) {
-            g_sb = fc.root->d_sb;
-            if (!g_sb->s_root) g_sb->s_root = dget(fc.root);
+        if (rc == 0 && fc.root) {
+            mounted_root = fc.root;
+            if (!g_sb && fc.root->d_sb) {
+                g_sb = fc.root->d_sb;
+                if (!g_sb->s_root) g_sb->s_root = dget(fc.root);
+            }
         }
         if (fc.ops && fc.ops->free) fc.ops->free(&fc);
     } else if (g_fs_type->mount) {
         struct dentry *root = g_fs_type->mount(g_fs_type, (int)fc.sb_flags, fc.source, NULL);
         if (IS_ERR(root)) rc = (int)PTR_ERR(root);
-        else rc = 0;
+        else {
+            rc = 0;
+            mounted_root = root;
+            if (!g_sb && root && root->d_sb) {
+                g_sb = root->d_sb;
+                if (!g_sb->s_root) g_sb->s_root = dget(root);
+            }
+        }
     }
 
-    if (rc != 0 || !g_sb || !g_sb->s_root) {
+    if (rc != 0 || !g_sb || (!mounted_root && !g_sb->s_root)) {
+        if (mounted_root) dput(mounted_root);
         if (g_sb) dde_vfs_unmount();
         return rc != 0 ? rc : -EIO;
     }
+    g_mount_root = mounted_root ? mounted_root : dget(g_sb->s_root);
     printk("dde_vfs: mounted %s (block_size=%lu)\n", dde_vfs_fs_name(), g_sb->s_blocksize);
     return 0;
 }
 
 void dde_vfs_unmount(void) {
+    if (g_mount_root) {
+        dput(g_mount_root);
+        g_mount_root = NULL;
+    }
     if (!g_sb) return;
     struct super_block *sb = g_sb;
     g_sb = NULL;
