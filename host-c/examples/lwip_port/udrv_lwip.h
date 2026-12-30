@@ -63,4 +63,18 @@ int udrv_lwip_http_get(struct udrv_lwip *st,
 const uint8_t *udrv_lwip_http_find_body(const uint8_t *resp, size_t resp_len,
                                         size_t *body_len);
 
+/* Deterministic streaming TX data generator callback. */
+typedef void (*udrv_lwip_tx_gen_fn)(size_t offset, uint8_t *buf, size_t len, void *ctx);
+
+/* Full-duplex streaming TCP RW transfer (supports multi-MiB without big RAM buffers).
+ * Concurrently writes `tx_len` bytes from `tx_gen` and reads `rx_expected` bytes
+ * into a streaming SHA-256 hash (`out_rx_sha256_hex`). Returns 0 on exact match. */
+int udrv_lwip_tcp_stream_rw(struct udrv_lwip *st,
+                            uint32_t dst_ip_host, uint16_t dst_port,
+                            size_t tx_len, udrv_lwip_tx_gen_fn tx_gen, void *tx_ctx,
+                            size_t rx_expected,
+                            char out_rx_sha256_hex[65],
+                            size_t *out_tx_done, size_t *out_rx_done,
+                            uint64_t timeout_ms);
+
 #endif /* UDRV_LWIP_H */

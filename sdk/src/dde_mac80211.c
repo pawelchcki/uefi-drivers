@@ -4,7 +4,7 @@
 /* Compact mac80211 STA MLME + WPA2-PSK 4-Way Handshake + AES-CCMP bridge */
 _Static_assert(sizeof(struct ieee80211_tx_info) <= sizeof(((struct sk_buff *)0)->cb),
                "ieee80211_tx_info exceeds sk_buff::cb");
-#define MAX_SCAN_BSS 16
+#define MAX_SCAN_BSS 64
 
 enum sta_state {
     STA_IDLE = 0, STA_AUTH_SENT, STA_AUTH_OK, STA_ASSOC_SENT,
@@ -328,7 +328,8 @@ static void handle_eapol_rx(const u8 *eapol, size_t len) {
     u16 body_len = get_be16_at(eapol + 2);
     u16 key_info = get_be16_at(eapol + 5);
     u16 kd_len = get_be16_at(eapol + 97);
-    if ((size_t)body_len + 4 > len || (size_t)99 + kd_len > len) return;
+    if ((size_t)body_len + 4 > len || (size_t)99 + kd_len > len ||
+        (size_t)body_len + 4 < (size_t)99 + kd_len) return;
 
     const u8 *replay = eapol + 9;
     bool pairwise = (key_info & 0x0008u) != 0;
@@ -356,13 +357,19 @@ static void handle_eapol_rx(const u8 *eapol, size_t len) {
 
     if (g_state == STA_EAPOL_WAIT_M3 && pairwise && ack && mic_flag &&
         (key_info & 0x0040u) && (key_info & 0x0200u)) {
+        if (memcmp(eapol + 17, g_anonce, 32) != 0) {
+            printk("mac80211: WPA2 M3 ANonce mismatch!\n");
+            return;
+        }
         size_t full_len = (size_t)body_len + 4;
         if (full_len > 512) return;
         u8 copy[512], calc_mic[20];
         memcpy(copy, eapol, full_len);
         memset(copy + 81, 0, 16);
         dde_hmac_sha1(g_ptk, 16, copy, full_len, calc_mic);
-        if (memcmp(calc_mic, eapol + 81, 16) != 0) {
+        u8 diff = 0;
+        for (int i = 0; i < 16; i++) diff |= (u8)(calc_mic[i] ^ eapol[81 + i]);
+        if (diff != 0) {
             printk("mac80211: WPA2 M3 MIC mismatch!\n");
             return;
         }
@@ -393,7 +400,7 @@ static void record_bss(const u8 *bssid, const u8 *ies, size_t ies_len, s8 rssi) 
         if (memcmp(g_scan_results[i].bssid, bssid, 6) == 0) { slot = &g_scan_results[i]; break; }
     }
     if (!slot) {
-        if (g_scan_count >= MAX_SCAN_BSS) return;
+        if (g_scan_count >= MAX_SCAN_BSS || (ssid_len == 0 && g_scan_count >= 48)) return;
         slot = &g_scan_results[g_scan_count++];
         memset(slot, 0, sizeof(*slot));
         memcpy(slot->bssid, bssid, 6);
@@ -463,7 +470,7 @@ static void handle_data_rx(const u8 *f, size_t flen, u16 fc, u16 stype) {
     size_t payload_len = plain_len - hdr_len - 8;
 
     if (ethertype == ETH_P_PAE) {
-        handle_eapol_rx(payload, payload_len);
+        if (!is_mcast) handle_eapol_rx(payload, payload_len);
         return;
     }
     if (g_state != STA_CONNECTED) return;

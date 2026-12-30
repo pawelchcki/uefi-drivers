@@ -81,6 +81,9 @@ static int apply_dynamic_relocs(uint8_t *base, uint64_t mapped_len,
         return -8;
     }
     uint64_t dyn_off = dyn_vaddr - base_vaddr;
+    if (!range_ok(dyn_off, dyn_memsz, mapped_len)) {
+        return -8;
+    }
     uint64_t rela_vaddr = 0, rela_sz = 0, rela_ent = sizeof(Elf64_Rela);
     int has_rela = 0;
 
@@ -104,6 +107,9 @@ static int apply_dynamic_relocs(uint8_t *base, uint64_t mapped_len,
     }
 
     uint64_t r_off = rela_vaddr - base_vaddr;
+    if (!range_ok(r_off, rela_sz, mapped_len)) {
+        return -8;
+    }
     for (uint64_t i = 0, n = rela_sz / sizeof(Elf64_Rela); i < n; ++i) {
         uint64_t ent_off = r_off + i * sizeof(Elf64_Rela);
         if (!range_ok(ent_off, sizeof(Elf64_Rela), mapped_len)) {
@@ -120,7 +126,7 @@ static int apply_dynamic_relocs(uint8_t *base, uint64_t mapped_len,
         if (!range_ok(target_off, sizeof(uint64_t), mapped_len)) {
             return -8;
         }
-        uint64_t val = (uint64_t)((int64_t)load_bias + rel.r_addend);
+        uint64_t val = (uint64_t)load_bias + (uint64_t)rel.r_addend;
         memcpy(base + target_off, &val, sizeof(val));
     }
     return 0;
@@ -143,10 +149,11 @@ int udrv_elf_load(EFI_BOOT_SERVICES *bs, const void *bytes, size_t len,
     }
 
     uint64_t base_vaddr = lay.min_vaddr & ~(UDRV_PAGE_SIZE - 1ULL);
-    uint64_t num_pages = (lay.max_vaddr - base_vaddr + UDRV_PAGE_SIZE - 1ULL) / UDRV_PAGE_SIZE;
-    if (num_pages == 0 || num_pages > (64ULL * 1024ULL)) {
+    uint64_t span = lay.max_vaddr - base_vaddr;
+    if (span == 0 || span > 64ULL * 1024ULL * UDRV_PAGE_SIZE) {
         return -12;
     }
+    uint64_t num_pages = (span + UDRV_PAGE_SIZE - 1ULL) / UDRV_PAGE_SIZE;
     uint64_t mapped_len = num_pages * UDRV_PAGE_SIZE;
 
     EFI_PHYSICAL_ADDRESS phys = 0;

@@ -342,15 +342,27 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
         if (*fmt != '%') { fmt_put(buf, size, &pos, *fmt++); continue; }
         fmt++;
         char pad = ' ';
-        int width = 0, lcnt = 0;
+        int width = 0, prec = -1, lcnt = 0;
         while (*fmt == '0' || *fmt == '-' || *fmt == '+' || *fmt == ' ' || *fmt == '#') {
             if (*fmt++ == '0') pad = '0';
         }
-        while (*fmt >= '0' && *fmt <= '9') width = width * 10 + (*fmt++ - '0');
+        if (*fmt == '*') {
+            width = va_arg(ap, int);
+            if (width < 0) width = 0;
+            fmt++;
+        } else {
+            while (*fmt >= '0' && *fmt <= '9') width = width * 10 + (*fmt++ - '0');
+        }
         if (*fmt == '.') {
             fmt++;
-            if (*fmt == '*') { (void)va_arg(ap, int); fmt++; }
-            else while (*fmt >= '0' && *fmt <= '9') fmt++;
+            if (*fmt == '*') {
+                prec = va_arg(ap, int);
+                if (prec < 0) prec = 0;
+                fmt++;
+            } else {
+                prec = 0;
+                while (*fmt >= '0' && *fmt <= '9') prec = prec * 10 + (*fmt++ - '0');
+            }
         }
         while (*fmt == 'l' || *fmt == 'h' || *fmt == 'z') {
             if (*fmt == 'l' || *fmt == 'z') lcnt++;
@@ -360,7 +372,16 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
         switch (spec) {
         case '%': fmt_put(buf, size, &pos, '%'); break;
         case 'c': fmt_put(buf, size, &pos, (char)va_arg(ap, int)); break;
-        case 's': fmt_str(buf, size, &pos, va_arg(ap, const char *)); break;
+        case 's': {
+            const char *s = va_arg(ap, const char *);
+            if (!s) s = "(null)";
+            if (prec >= 0) {
+                for (int k = 0; k < prec && s[k]; k++) fmt_put(buf, size, &pos, s[k]);
+            } else {
+                fmt_str(buf, size, &pos, s);
+            }
+            break;
+        }
         case 'd': case 'i': {
             s64 v = lcnt ? va_arg(ap, long) : (s64)va_arg(ap, int);
             if (v < 0) { fmt_put(buf, size, &pos, '-'); v = -v; }
@@ -386,7 +407,51 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
                     va_end(cp);
                     fmt_str(buf, size, &pos, tmp);
                 }
-            } else { fmt_str(buf, size, &pos, "0x"); fmt_uint(buf, size, &pos, (u64)(uintptr_t)ptr, 16, false, 0, '0'); }
+            } else if (*fmt == 'h') {
+                fmt++;
+                char sep = ' ';
+                if (*fmt == 'N') { sep = 0; fmt++; }
+                else if (*fmt == 'C') { sep = ':'; fmt++; }
+                else if (*fmt == 'D') { sep = '-'; fmt++; }
+                int n = width > 0 ? width : 1;
+                if (n > 64) n = 64;
+                if (!ptr) { fmt_str(buf, size, &pos, "(null)"); }
+                else {
+                    const u8 *bytes = (const u8 *)ptr;
+                    for (int bi = 0; bi < n; bi++) {
+                        if (bi && sep) fmt_put(buf, size, &pos, sep);
+                        fmt_uint(buf, size, &pos, bytes[bi], 16, false, 2, '0');
+                    }
+                }
+            } else if (*fmt == 'U') {
+                fmt++;
+                if (*fmt == 'b' || *fmt == 'l' || *fmt == 'B' || *fmt == 'L') fmt++;
+                if (!ptr) { fmt_str(buf, size, &pos, "(null)"); }
+                else {
+                    const u8 *u = (const u8 *)ptr;
+                    for (int bi = 0; bi < 16; bi++) {
+                        if (bi == 4 || bi == 6 || bi == 8 || bi == 10) fmt_put(buf, size, &pos, '-');
+                        fmt_uint(buf, size, &pos, u[bi], 16, false, 2, '0');
+                    }
+                }
+            } else if (*fmt == 'g') {
+                fmt++;
+                fmt_str(buf, size, &pos, ptr ? "/dev/uefi0" : "(null)");
+            } else if (*fmt == 'I' && fmt[1] == '4') {
+                fmt += 2;
+                if (!ptr) { fmt_str(buf, size, &pos, "(null)"); }
+                else {
+                    const u8 *ip = (const u8 *)ptr;
+                    for (int bi = 0; bi < 4; bi++) {
+                        if (bi) fmt_put(buf, size, &pos, '.');
+                        fmt_uint(buf, size, &pos, ip[bi], 10, false, 0, '0');
+                    }
+                }
+            } else {
+                if (*fmt == 's' || *fmt == 'S' || *fmt == 'B' || *fmt == 'f' || *fmt == 'F') fmt++;
+                fmt_str(buf, size, &pos, "0x");
+                fmt_uint(buf, size, &pos, (u64)(uintptr_t)ptr, 16, false, 0, '0');
+            }
             break;
         }
         default:
@@ -452,6 +517,7 @@ void *kmalloc(size_t size, gfp_t flags) {
     if (size > 64 && size <= PAGE_SIZE && (size & (size - 1)) == 0) {
         align = size;
     }
+    if (size > SIZE_MAX - align - sizeof(struct dde_alloc_hdr)) return NULL;
     size_t total = size + align + sizeof(struct dde_alloc_hdr);
     void *raw = g_ops->alloc_pool(g_ops->ctx, total, align);
     if (!raw) return NULL;
@@ -466,13 +532,20 @@ void *kmalloc(size_t size, gfp_t flags) {
 }
 
 void *kzalloc(size_t size, gfp_t flags) { return kmalloc(size, flags | __GFP_ZERO); }
-void *kcalloc(size_t n, size_t size, gfp_t flags) { return kzalloc(n * size, flags); }
-void *kmalloc_array(size_t n, size_t size, gfp_t flags) { return kmalloc(n * size, flags); }
+void *kcalloc(size_t n, size_t size, gfp_t flags) {
+    if (n != 0 && size > SIZE_MAX / n) return NULL;
+    return kzalloc(n * size, flags);
+}
+void *kmalloc_array(size_t n, size_t size, gfp_t flags) {
+    if (n != 0 && size > SIZE_MAX / n) return NULL;
+    return kmalloc(n * size, flags);
+}
 
 void *krealloc(const void *p, size_t new_size, gfp_t flags) {
     if (!p) return kmalloc(new_size, flags);
     if (new_size == 0) { kfree(p); return NULL; }
     const struct dde_alloc_hdr *hdr = ((const struct dde_alloc_hdr *)p) - 1;
+    if (hdr->magic != DDE_ALLOC_MAGIC) return NULL;
     void *np = kmalloc(new_size, flags);
     if (!np) return NULL;
     size_t copy_len = hdr->size < new_size ? hdr->size : new_size;

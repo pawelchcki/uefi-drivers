@@ -16,6 +16,27 @@ target_compile_options(dde_wpa2_test PRIVATE
 add_test(NAME wpa2_crypto_vectors COMMAND dde_wpa2_test)
 set_tests_properties(wpa2_crypto_vectors PROPERTIES LABELS "unit;crypto;wifi")
 
+# Native adversarial fuzz & boundary torture tests (WPA2/CCMP/AES-KW + ELF64 loader with guard pages)
+add_executable(dde_torture_test
+    src/dde_wpa2.c
+    ../host-c/src/elf.c
+    tests/dde_torture_test.c
+)
+target_include_directories(dde_torture_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../host-c/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../host-c/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../abi"
+)
+target_compile_options(dde_torture_test PRIVATE
+    -std=gnu11 -O2 -Wall -Wextra
+)
+add_test(NAME adversarial_crypto_elf_torture COMMAND dde_torture_test)
+set_tests_properties(adversarial_crypto_elf_torture PROPERTIES LABELS "unit;stress;security")
+
+# Native guard-page torture test for dde_core.c (requires upstream Linux bitfield.h staged by udrv_modules)
+set(_have_dde_core_torture FALSE)
+
 # Build freestanding Linux .udrv modules via scripts/build_drivers.py
 set(UEFI_DRIVERS_UDRV_DIR "${CMAKE_CURRENT_BINARY_DIR}/udrv")
 set(UEFI_DRIVERS_UDRV_DIR "${UEFI_DRIVERS_UDRV_DIR}" PARENT_SCOPE)
@@ -61,6 +82,35 @@ if(UEFI_DRIVERS_LINUX_SRC AND EXISTS "${UEFI_DRIVERS_LINUX_SRC}/drivers/net")
         VERBATIM
     )
     add_custom_target(udrv_modules ALL DEPENDS "${_udrv_stamp}")
+
+    add_library(dde_core_torture_kern STATIC
+        src/dde_core.c
+        src/dde_fiber.S
+        tests/dde_core_torture_kernel.c
+    )
+    add_dependencies(dde_core_torture_kern udrv_modules)
+    target_include_directories(dde_core_torture_kern PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../abi"
+        "${UEFI_DRIVERS_UDRV_DIR}"
+    )
+    target_compile_options(dde_core_torture_kern PRIVATE
+        $<$<COMPILE_LANGUAGE:C>:-std=gnu11 -O2 -ffreestanding -fno-builtin -Wall -Wextra -Wno-sign-compare>
+    )
+
+    add_executable(dde_core_torture_test
+        tests/dde_core_torture_host.c
+    )
+    target_include_directories(dde_core_torture_test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../abi"
+    )
+    target_compile_options(dde_core_torture_test PRIVATE
+        -std=gnu11 -O2 -Wall -Wextra
+    )
+    target_link_libraries(dde_core_torture_test PRIVATE dde_core_torture_kern)
+    add_test(NAME adversarial_dde_core_torture COMMAND dde_core_torture_test)
+    set_tests_properties(adversarial_dde_core_torture PROPERTIES LABELS "unit;stress;memory")
 else()
     message(STATUS "UEFI_DRIVERS_LINUX_SRC not set; skipping .udrv builds (pass -DUEFI_DRIVERS_LINUX_SRC=/path/to/linux-6.18.x)")
 endif()
