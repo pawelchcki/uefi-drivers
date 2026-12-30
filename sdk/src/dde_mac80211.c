@@ -37,7 +37,12 @@ static const u8 WPA2_RSN_IE[22] = {
     0x00, 0x0f, 0xac, 0x02, 0x00, 0x00,
 };
 static const u8 LLC_SNAP_HDR[6] = { 0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00 };
-static const u8 SUPP_RATES_IE[6] = { WLAN_EID_SUPP_RATES, 4, 0x82, 0x84, 0x8b, 0x96 };
+static const u8 SUPP_RATES_2G[10] = {
+    WLAN_EID_SUPP_RATES, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24
+};
+static const u8 SUPP_RATES_5G[10] = {
+    WLAN_EID_SUPP_RATES, 8, 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c
+};
 static const u8 BCAST_MAC[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
 
 static inline void put_le16_at(u8 *p, u16 v) { p[0] = (u8)v; p[1] = (u8)(v >> 8); }
@@ -64,18 +69,34 @@ static void gen_snonce(u8 out[32]) {
     }
 }
 
-static void tx_80211_raw(const u8 *frame, size_t len, struct ieee80211_sta *sta) {
+static u8 g_cur_channel = 1;
+
+static void tx_80211_raw_key(const u8 *frame, size_t len,
+                             struct ieee80211_sta *sta,
+                             struct ieee80211_key_conf *key) {
     if (!g_hw || !g_hw->ops || !g_hw->ops->tx) return;
-    struct sk_buff *skb = alloc_skb((unsigned int)len + 64, GFP_ATOMIC);
+    unsigned int headroom = g_hw->extra_tx_headroom > 64u ? g_hw->extra_tx_headroom : 64u;
+    struct sk_buff *skb = alloc_skb((unsigned int)len + headroom + 64u, GFP_ATOMIC);
     if (!skb) return;
-    skb_reserve(skb, 32);
+    skb_reserve(skb, headroom);
     skb_put_data(skb, frame, (unsigned int)len);
+    struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+    memset(info, 0, sizeof(*info));
+    info->band = (g_cur_channel <= 14) ? NL80211_BAND_2GHZ : NL80211_BAND_5GHZ;
+    info->control.vif = &g_vif;
+    info->control.hw_key = key;
+    info->control.rates[0].idx = 0;
+    info->control.rates[0].count = 4;
+    info->control.rates[1].idx = -1;
     struct ieee80211_tx_control ctrl = { .sta = sta };
     g_hw->ops->tx(g_hw, &ctrl, skb);
     g_stat_tx_frames++;
+    dde_core_poll_once();
 }
 
-static u8 g_cur_channel;
+static void tx_80211_raw(const u8 *frame, size_t len, struct ieee80211_sta *sta) {
+    tx_80211_raw_key(frame, len, sta, NULL);
+}
 
 static void tune_channel(u8 channel) {
     if (!g_hw || !g_hw->ops || !g_hw->ops->config) return;
@@ -88,7 +109,8 @@ static void tune_channel(u8 channel) {
                      (channel <= 14) ? (2407u + 5u * channel) : (5000u + 5u * channel);
     g_hw->conf.chandef.chan = &ch;
     g_hw->conf.chandef.center_freq1 = ch.center_freq;
-    g_hw->ops->config(g_hw, -1, IEEE80211_CONF_CHANGE_CHANNEL);
+    g_hw->conf.chandef.width = NL80211_CHAN_WIDTH_20;
+    (void)g_hw->ops->config(g_hw, -1, IEEE80211_CONF_CHANGE_CHANNEL);
 }
 
 static bool poll_until(enum sta_state min_state, unsigned long timeout_ms) {
@@ -104,12 +126,13 @@ static bool poll_until(enum sta_state min_state, unsigned long timeout_ms) {
 
 static void send_probe_req(void) {
     u8 buf[64];
+    const u8 *rates = (g_cur_channel <= 14) ? SUPP_RATES_2G : SUPP_RATES_5G;
     init_80211_hdr(buf, IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_PROBE_REQ,
                    BCAST_MAC, g_vif.addr, BCAST_MAC);
     buf[24] = WLAN_EID_SSID;
     buf[25] = 0;
-    memcpy(buf + 26, SUPP_RATES_IE, sizeof(SUPP_RATES_IE));
-    tx_80211_raw(buf, 26 + sizeof(SUPP_RATES_IE), NULL);
+    memcpy(buf + 26, rates, 10);
+    tx_80211_raw(buf, 36, NULL);
 }
 
 static void send_auth_req(void) {
@@ -124,6 +147,7 @@ static void send_auth_req(void) {
 
 static void send_assoc_req(void) {
     u8 buf[128];
+    const u8 *rates = (g_target_channel <= 14) ? SUPP_RATES_2G : SUPP_RATES_5G;
     init_80211_hdr(buf, IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_ASSOC_REQ,
                    g_target_bssid, g_vif.addr, g_target_bssid);
     put_le16_at(buf + 24, (g_target_security == DDE_WIFI_SEC_WPA2) ? 0x0411u : 0x0401u);
@@ -133,8 +157,8 @@ static void send_assoc_req(void) {
     buf[pos++] = (u8)g_target_ssid_len;
     memcpy(buf + pos, g_target_ssid, g_target_ssid_len);
     pos += g_target_ssid_len;
-    memcpy(buf + pos, SUPP_RATES_IE, sizeof(SUPP_RATES_IE));
-    pos += sizeof(SUPP_RATES_IE);
+    memcpy(buf + pos, rates, 10);
+    pos += 10;
     if (g_target_security == DDE_WIFI_SEC_WPA2) {
         memcpy(buf + pos, WPA2_RSN_IE, sizeof(WPA2_RSN_IE));
         pos += sizeof(WPA2_RSN_IE);
@@ -201,7 +225,7 @@ static void install_wpa2_keys(void) {
     g_ptk_conf.cipher = WLAN_CIPHER_SUITE_CCMP;
     g_ptk_conf.icv_len = 8;
     g_ptk_conf.iv_len = 8;
-    g_ptk_conf.flags = IEEE80211_KEY_FLAG_PAIRWISE | IEEE80211_KEY_FLAG_GENERATE_IV;
+    g_ptk_conf.flags = IEEE80211_KEY_FLAG_PAIRWISE;
     g_ptk_conf.keylen = 16;
     memcpy(g_ptk_conf.key, g_ptk + 32, 16);
 
@@ -469,11 +493,27 @@ int32_t dde_mac80211_open(void) {
     g_vif.type = NL80211_IFTYPE_STATION;
     memcpy(g_vif.addr, g_hw->wiphy->perm_addr, ETH_ALEN);
     g_vif.bss_conf.vif = &g_vif;
+    g_vif.bss_conf.qos = true;
     memcpy(g_vif.bss_conf.addr, g_vif.addr, ETH_ALEN);
     g_vif.link_conf[0] = &g_vif.bss_conf;
     if (g_hw->ops->add_interface) {
         int rc = g_hw->ops->add_interface(g_hw, &g_vif);
         if (rc != 0) return rc;
+    }
+    if (g_hw->ops->conf_tx) {
+        static const struct ieee80211_tx_queue_params wmm[4] = {
+            { .txop = 47, .cw_min = 3,  .cw_max = 7,    .aifs = 2 },
+            { .txop = 94, .cw_min = 7,  .cw_max = 15,   .aifs = 2 },
+            { .txop = 0,  .cw_min = 15, .cw_max = 1023, .aifs = 3 },
+            { .txop = 0,  .cw_min = 15, .cw_max = 1023, .aifs = 7 },
+        };
+        for (u16 q = 0; q < 4; q++) {
+            (void)g_hw->ops->conf_tx(g_hw, &g_vif, 0, q, &wmm[q]);
+        }
+    }
+    if (g_hw->ops->configure_filter) {
+        unsigned int total = FIF_ALLMULTI | FIF_OTHER_BSS | FIF_BCN_PRBRESP_PROMISC;
+        g_hw->ops->configure_filter(g_hw, total, &total, 0);
     }
     g_hw_started = true;
     g_state = STA_IDLE;
@@ -501,16 +541,35 @@ int32_t dde_mac80211_link_up(void) { return (g_state == STA_CONNECTED) ? 1 : 0; 
 int32_t dde_mac80211_scan(struct dde_wifi_bss *out_bss, size_t max_bss) {
     if (!g_hw_started) return -ENODEV;
     g_scan_count = 0;
-    static const u8 scan_channels[] = { 1, 6, 11, 36 };
+    static const u8 scan_channels[] = { 1, 6, 11, 36, 40, 44, 48, 149, 153, 157, 161 };
     for (size_t c = 0; c < ARRAY_SIZE(scan_channels); c++) {
-        size_t before = g_scan_count;
         tune_channel(scan_channels[c]);
         send_probe_req();
-        unsigned long until = dde_jiffies() + 400;
-        while (time_before(dde_jiffies(), until) && g_scan_count == before) {
+        unsigned long start = dde_jiffies();
+        unsigned long mid = start + 110;
+        unsigned long until = start + 220;
+        bool second_probe = false;
+        while (time_before(dde_jiffies(), until)) {
+            if (!second_probe && time_after_eq(dde_jiffies(), mid)) {
+                second_probe = true;
+                send_probe_req();
+            }
             dde_core_poll_once();
             udelay(500);
         }
+    }
+    printk("mac80211: scan done bss=%u rx=%llu tx=%llu\n",
+           (unsigned)g_scan_count, (unsigned long long)g_stat_rx_frames,
+           (unsigned long long)g_stat_tx_frames);
+    for (size_t i = 0; i < g_scan_count && i < 6; i++) {
+        char sbuf[33];
+        size_t sl = g_scan_results[i].ssid_len;
+        if (sl > 32) sl = 32;
+        memcpy(sbuf, g_scan_results[i].ssid, sl);
+        sbuf[sl] = '\0';
+        printk("mac80211: bss[%u] ch=%u sec=%u ssid=%s\n",
+               (unsigned)i, (unsigned)g_scan_results[i].channel,
+               (unsigned)g_scan_results[i].security, sbuf);
     }
     size_t copy = g_scan_count < max_bss ? g_scan_count : max_bss;
     if (out_bss && copy > 0) memcpy(out_bss, g_scan_results, copy * sizeof(*out_bss));
@@ -564,6 +623,8 @@ int32_t dde_mac80211_connect(const uint8_t *ssid, size_t ssid_len,
     g_ap_sta.aid = g_aid;
     g_ap_sta.deflink.sta = &g_ap_sta;
     memcpy(g_ap_sta.deflink.addr, g_target_bssid, 6);
+    g_ap_sta.deflink.supp_rates[NL80211_BAND_2GHZ] = 0xfffu;
+    g_ap_sta.deflink.supp_rates[NL80211_BAND_5GHZ] = 0xffu;
     g_ap_sta.link[0] = &g_ap_sta.deflink;
     transition_ap_sta(true);
 
@@ -573,7 +634,7 @@ int32_t dde_mac80211_connect(const uint8_t *ssid, size_t ssid_len,
     g_vif.bss_conf.aid = g_vif.cfg.aid = g_aid;
     if (g_hw->ops->bss_info_changed) {
         g_hw->ops->bss_info_changed(g_hw, &g_vif, &g_vif.bss_conf,
-                                    BSS_CHANGED_ASSOC | BSS_CHANGED_BSSID);
+                                    BSS_CHANGED_ASSOC | BSS_CHANGED_BSSID | BSS_CHANGED_QOS);
     }
 
     if (g_target_security == DDE_WIFI_SEC_OPEN) { g_state = STA_CONNECTED; return 0; }
@@ -621,6 +682,11 @@ int32_t dde_mac80211_tx_eth(const uint8_t *eth_frame, size_t len) {
             return -EIO;
         }
         tx_80211_raw(out, enc_len, &g_ap_sta);
+    } else if (g_target_security == DDE_WIFI_SEC_WPA2 && g_hw_crypto) {
+        put_le16_at(hdr + 0, get_le16_at(hdr + 0) | IEEE80211_FCTL_PROTECTED);
+        memcpy(out, hdr, 24);
+        memcpy(out + 24, plain, plain_len);
+        tx_80211_raw_key(out, 24 + plain_len, &g_ap_sta, &g_ptk_conf);
     } else {
         memcpy(out, hdr, 24);
         memcpy(out + 24, plain, plain_len);
