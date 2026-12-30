@@ -2656,7 +2656,7 @@ static inline int  cont_write_begin(struct file *f, struct address_space *m, lof
 static inline int  generic_cont_expand_simple(struct inode *i, loff_t sz) { (void)i; (void)sz; return -EROFS; }
 static inline int  generic_error_remove_folio(struct address_space *m, struct folio *f) { (void)m; (void)f; return 0; }
 static inline int  bdev_validate_blocksize(struct block_device *bdev, int size) {
-    (void)bdev; return (size >= 512 && size <= 65536 && (size & (size - 1)) == 0) ? 0 : -EINVAL;
+    (void)bdev; return (size >= 512 && size <= (int)PAGE_SIZE && (size & (size - 1)) == 0) ? 0 : -EINVAL;
 }
 
 /* iomap read support (used by xfs, ext4, etc.) */

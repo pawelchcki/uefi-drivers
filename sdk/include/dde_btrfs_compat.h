@@ -854,12 +854,30 @@ static inline int bio_split_rw_at(struct bio *bio, const struct queue_limits *li
 static inline void *bvec_kmap_local(struct bio_vec *bv) {
     return (bv && bv->bv_page) ? ((u8 *)page_address(bv->bv_page) + bv->bv_offset) : NULL;
 }
-static inline void zero_fill_bio(struct bio *bio) {
-    if (!bio) return;
-    for (unsigned short i = 0; i < bio->bi_vcnt; i++) {
-        struct bio_vec *bv = &bio->bi_io_vec[i];
-        if (bv->bv_page) memset((u8 *)page_address(bv->bv_page) + bv->bv_offset, 0, bv->bv_len);
+static inline void zero_fill_bio_iter(struct bio *bio, struct bvec_iter iter) {
+    if (!bio || iter.bi_size == 0) return;
+    unsigned int rem = iter.bi_size;
+    unsigned int idx = iter.bi_idx;
+    unsigned int done = iter.bi_bvec_done;
+    while (rem > 0 && idx < bio->bi_vcnt) {
+        struct bio_vec *bv = &bio->bi_io_vec[idx++];
+        if (done >= bv->bv_len) {
+            done -= bv->bv_len;
+            continue;
+        }
+        unsigned int avail = bv->bv_len - done;
+        unsigned int take = rem < avail ? rem : avail;
+        if (bv->bv_virt) {
+            memset((u8 *)bv->bv_virt + bv->bv_offset + done, 0, take);
+        } else if (bv->bv_page && page_address(bv->bv_page)) {
+            memset((u8 *)page_address(bv->bv_page) + bv->bv_offset + done, 0, take);
+        }
+        done = 0;
+        rem -= take;
     }
+}
+static inline void zero_fill_bio(struct bio *bio) {
+    if (bio) zero_fill_bio_iter(bio, bio->bi_iter);
 }
 static inline bool blkcg_punt_bio_submit(struct bio *bio) { (void)bio; return false; }
 

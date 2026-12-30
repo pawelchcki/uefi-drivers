@@ -80,7 +80,7 @@ int32_t udrv_block_read(EFI_BOOT_SERVICES *bs, const struct udrv_block_dev *dev,
     }
 
     uint32_t bsz = dev->block_size;
-    if (bsz == 0 || !bs) {
+    if (bsz == 0 || !bs || !dev->block_io->ReadBlocks) {
         return -22;
     }
     uint64_t start_lba = byte_offset / bsz;
@@ -102,8 +102,8 @@ int32_t udrv_block_read(EFI_BOOT_SERVICES *bs, const struct udrv_block_dev *dev,
         chunk_bytes = bsz;
     }
     chunk_bytes = (chunk_bytes / bsz) * bsz;
-    size_t extra_align = (align > 4096u) ? (size_t)align : 0u;
-    if (extra_align > SIZE_MAX - chunk_bytes - 4095u) {
+    size_t extra_align = (align > 4096u || (4096u % align) != 0u) ? (size_t)align : 0u;
+    if (extra_align > SIZE_MAX - chunk_bytes || chunk_bytes + extra_align > SIZE_MAX - 4095u) {
         return -12; /* -ENOMEM */
     }
     size_t pages = (chunk_bytes + extra_align + 4095u) / 4096u;

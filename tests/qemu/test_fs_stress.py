@@ -30,6 +30,7 @@ from test_fs import find_ovmf, _make_exfat_entry_set
 DEEP_BYTES = b"deep-nested-uefi-torture-payload\n"
 BIG_SIZE = 2 * 1024 * 1024
 SPARSE_SIZE = 256 * 1024
+COMPRESS_SIZE = 512 * 1024
 
 
 def build_big_payload() -> bytes:
@@ -37,6 +38,18 @@ def build_big_payload() -> bytes:
     for i in range(BIG_SIZE):
         out[i] = ((i * 73) ^ (i >> 5) ^ 0xA5) & 0xFF
     return bytes(out)
+
+
+def build_compressible_payload() -> bytes:
+    """512 KiB (> 64-slot folio cache) highly compressible non-zero payload for Btrfs zstd/zlib/lzo."""
+    chunk = b"BTRFS_ZSTD_COMPRESS_NONZERO_BLOCK_0123456789ABCDEF\n" * 64
+    out = bytearray()
+    blk = 0
+    while len(out) < COMPRESS_SIZE:
+        out.extend(f"[BLK:{blk:04d}]".encode())
+        out.extend(chunk)
+        blk += 1
+    return bytes(out[:COMPRESS_SIZE])
 
 
 def create_sparse_file(path: pathlib.Path) -> bytes:
@@ -52,9 +65,10 @@ def create_sparse_file(path: pathlib.Path) -> bytes:
     return path.read_bytes()
 
 
-def populate_torture_tree(root: pathlib.Path, big: bytes) -> bytes:
+def populate_torture_tree(root: pathlib.Path, big: bytes, comp: bytes) -> bytes:
     (root / "empty.bin").write_bytes(b"")
     (root / "big_2m.bin").write_bytes(big)
+    (root / "compress_test.bin").write_bytes(comp)
     sparse_bytes = create_sparse_file(root / "sparse.bin")
 
     deep = root / "a" / "b" / "c" / "d" / "e" / "f" / "g" / "h"
@@ -141,14 +155,14 @@ def build_exfat_torture_image(img: pathlib.Path, big: bytes) -> None:
     img.write_bytes(bytes(data))
 
 
-def build_torture_image(fs_type: str, tmp_dir: pathlib.Path, big: bytes):
+def build_torture_image(fs_type: str, tmp_dir: pathlib.Path, big: bytes, comp: bytes):
     img = tmp_dir / f"torture_{fs_type}.img"
     src_dir = tmp_dir / f"src_{fs_type}"
     src_dir.mkdir()
 
     if fs_type == "exfat":
         build_exfat_torture_image(img, big)
-        return img, None, False, False, False
+        return img, None, None, False, False, False
 
     if fs_type == "ntfs3":
         img.write_bytes(b"\x00" * (16 * 1024 * 1024))
@@ -159,9 +173,9 @@ def build_torture_image(fs_type: str, tmp_dir: pathlib.Path, big: bytes):
         big_f.write_bytes(big)
         subprocess.run(["ntfscp", "-f", str(img), str(empty_f), "/empty.bin"], check=True, capture_output=True)
         subprocess.run(["ntfscp", "-f", str(img), str(big_f), "/big_2m.bin"], check=True, capture_output=True)
-        return img, None, False, False, False
+        return img, None, None, False, False, False
 
-    sparse_bytes = populate_torture_tree(src_dir, big)
+    sparse_bytes = populate_torture_tree(src_dir, big, comp)
     if fs_type == "squashfs":
         subprocess.run(
             ["mksquashfs", str(src_dir), str(img), "-comp", "gzip", "-noappend", "-quiet"],
@@ -172,7 +186,7 @@ def build_torture_image(fs_type: str, tmp_dir: pathlib.Path, big: bytes):
         if pad:
             with img.open("ab") as f:
                 f.write(b"\x00" * pad)
-        return img, sparse_bytes, True, True, True
+        return img, sparse_bytes, comp, True, True, True
 
     if fs_type == "ext4":
         img.write_bytes(b"\x00" * (32 * 1024 * 1024))
@@ -180,15 +194,19 @@ def build_torture_image(fs_type: str, tmp_dir: pathlib.Path, big: bytes):
             ["mkfs.ext4", "-q", "-F", "-d", str(src_dir), "-L", "TORTURE", str(img)],
             check=True,
         )
-        return img, sparse_bytes, True, True, True
+        return img, sparse_bytes, comp, True, True, True
 
     if fs_type == "btrfs":
         img.write_bytes(b"\x00" * (160 * 1024 * 1024))
-        subprocess.run(
-            ["mkfs.btrfs", "-q", "-f", "-r", str(src_dir), "-L", "TORTURE", str(img)],
-            check=True,
+        help_res = subprocess.run(
+            ["mkfs.btrfs", "--help"], capture_output=True, text=True, check=False
         )
-        return img, sparse_bytes, True, True, True
+        cmd = ["mkfs.btrfs", "-q", "-f"]
+        if "--compress" in (help_res.stdout + help_res.stderr):
+            cmd += ["--compress", "zstd"]
+        cmd += ["-r", str(src_dir), "-L", "TORTURE", str(img)]
+        subprocess.run(cmd, check=True)
+        return img, sparse_bytes, comp, True, True, True
 
     if fs_type == "xfs":
         with img.open("wb") as f:
@@ -199,6 +217,7 @@ def build_torture_image(fs_type: str, tmp_dir: pathlib.Path, big: bytes):
             "d--755 0 0",
             f"empty.bin ---644 0 0 {src_dir / 'empty.bin'}",
             f"big_2m.bin ---644 0 0 {src_dir / 'big_2m.bin'}",
+            f"compress_test.bin ---644 0 0 {src_dir / 'compress_test.bin'}",
             f"sparse.bin ---644 0 0 {src_dir / 'sparse.bin'}",
             "a d--755 0 0",
             "b d--755 0 0",
@@ -230,7 +249,7 @@ def build_torture_image(fs_type: str, tmp_dir: pathlib.Path, big: bytes):
             ["mkfs.xfs", "-q", "-f", "-p", str(proto), "-L", "TORTURE", str(img)],
             check=True,
         )
-        return img, sparse_bytes, True, True, True
+        return img, sparse_bytes, comp, True, True, True
 
     raise ValueError(f"Unsupported fs_type: {fs_type}")
 
@@ -260,6 +279,7 @@ def main():
 
     big = build_big_payload()
     big_sha = hashlib.sha256(big).hexdigest()
+    comp = build_compressible_payload()
 
     with tempfile.TemporaryDirectory(prefix=f"udrv_fs_stress_{fs_type}_") as tmp:
         tmp_dir = pathlib.Path(tmp)
@@ -267,8 +287,11 @@ def main():
         shutil.copyfile(ovmf_vars_src, vars_fd)
         vars_fd.chmod(0o644)
 
-        disk_img, sparse_bytes, exp_deep, exp_many, exp_sym = build_torture_image(fs_type, tmp_dir, big)
+        disk_img, sparse_bytes, comp_bytes, exp_deep, exp_many, exp_sym = build_torture_image(
+            fs_type, tmp_dir, big, comp
+        )
         sparse_sha = hashlib.sha256(sparse_bytes).hexdigest() if sparse_bytes is not None else None
+        comp_sha = hashlib.sha256(comp_bytes).hexdigest() if comp_bytes is not None else None
 
         # 3 hostile/corrupt disks placed BEFORE the valid disk!
         zero_img = tmp_dir / "corrupt_zeros.img"
@@ -280,6 +303,17 @@ def main():
 
         mangled_img = tmp_dir / "corrupt_superblock.img"
         build_corrupt_copy(disk_img, mangled_img, fs_type)
+
+        extra_hostile_drives = []
+        if fs_type == "ext4":
+            # Blocksize > PAGE_SIZE (8192) MUST be cleanly rejected by sb_set_blocksize() without crash!
+            bigblk_img = tmp_dir / "corrupt_ext4_8k.img"
+            bigblk_img.write_bytes(b"\x00" * (8 * 1024 * 1024))
+            subprocess.run(
+                ["mkfs.ext4", "-q", "-F", "-b", "8192", "-L", "BIGBLK", str(bigblk_img)],
+                check=True,
+            )
+            extra_hostile_drives.extend(["-drive", f"if=virtio,format=raw,readonly=on,file={bigblk_img}"])
 
         # Record exact disk SHA-256 BEFORE attaching WRITABLE (readonly=off) to QEMU!
         disk_sha_before = sha256_file(disk_img)
@@ -300,6 +334,7 @@ def main():
             "-drive", f"if=virtio,format=raw,readonly=on,file={zero_img}",
             "-drive", f"if=virtio,format=raw,readonly=on,file={rand_img}",
             "-drive", f"if=virtio,format=raw,readonly=on,file={mangled_img}",
+            *extra_hostile_drives,
             "-drive", f"if=virtio,format=raw,readonly=off,file={disk_img}",
         ]
         print(f"Launching QEMU adversarial FS torture ({fs_type}):", " ".join(cmd), flush=True)
@@ -324,6 +359,8 @@ def main():
             raise AssertionError(f"Missing pass marker:\n  expected: {expected}")
         if sparse_sha and f"sparse_ok=1 sparse_sha256={sparse_sha}" not in output:
             raise AssertionError(f"Sparse file verification failed (expected {sparse_sha})")
+        if comp_sha and f"compress_ok=1 compress_sha256={comp_sha}" not in output:
+            raise AssertionError(f"Compressed file verification failed (expected {comp_sha})")
         if exp_deep and "deep_ok=1" not in output:
             raise AssertionError("Expected deep_ok=1")
         if exp_many and "many_ok=1" not in output:

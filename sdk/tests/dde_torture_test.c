@@ -137,6 +137,96 @@ static int test_wpa2_adversarial(void) {
         }
     }
 
+    /* 1d2. 26-byte QoS Data frames (different TIDs, tampered QoS control, Key ID, WDS/+HTC reject) */
+    for (uint8_t tid = 0; tid < 16; tid++) {
+        uint8_t qhdr[26];
+        memset(qhdr, 0, sizeof(qhdr));
+        qhdr[0] = 0x88; /* QoS Data (FTYPE=0x08 | STYPE=0x80) */
+        qhdr[1] = 0x02; /* FromDS */
+        fill_rand(qhdr + 4, 18); /* A1, A2, A3 */
+        qhdr[22] = 0x20; /* seq=2, frag=0 */
+        qhdr[24] = tid;  /* QoS Control: TID */
+        qhdr[25] = 0x00;
+
+        size_t plen = 64 + (size_t)tid * 7;
+        fill_rand(plain, plen);
+        uint64_t pn = 0x1000ULL + tid;
+        uint8_t key_id = tid & 3u;
+        size_t qenc_len = 0, qdec_len = 0;
+        uint64_t qdec_pn = 0;
+
+        if (!dde_ccmp_encrypt(tk, key_id, pn, qhdr, plain, plen, enc, &qenc_len)) {
+            fprintf(stderr, "FAIL: qos ccmp_encrypt failed tid=%u\n", tid);
+            return 1;
+        }
+        if (qenc_len != 26 + 8 + plen + 8) {
+            fprintf(stderr, "FAIL: qos ccmp_encrypt bad len=%zu tid=%u\n", qenc_len, tid);
+            return 1;
+        }
+        /* Verify Key ID and ExtIV encoded at offset 26 + 3 = 29 */
+        if ((enc[29] >> 6) != key_id || (enc[29] & 0x20u) == 0) {
+            fprintf(stderr, "FAIL: qos ccmp header key_id/ExtIV mismatch tid=%u\n", tid);
+            return 1;
+        }
+        if (!dde_ccmp_decrypt(tk, enc, qenc_len, dec, &qdec_len, &qdec_pn)) {
+            fprintf(stderr, "FAIL: qos ccmp_decrypt failed tid=%u\n", tid);
+            return 1;
+        }
+        if (qdec_len != 26 + plen || qdec_pn != pn ||
+            dec[24] != tid || memcmp(dec + 26, plain, plen) != 0) {
+            fprintf(stderr, "FAIL: qos ccmp roundtrip mismatch tid=%u\n", tid);
+            return 1;
+        }
+
+        /* Tampering QoS Control TID bits (bits 0..3) MUST fail MIC! */
+        enc[24] ^= 0x01u;
+        if (dde_ccmp_decrypt(tk, enc, qenc_len, dec, &qdec_len, &qdec_pn)) {
+            fprintf(stderr, "FAIL: qos ccmp accepted tampered TID bit 0 (tid=%u)\n", tid);
+            return 1;
+        }
+        enc[24] ^= 0x01u;
+
+        enc[24] ^= 0x08u;
+        if (dde_ccmp_decrypt(tk, enc, qenc_len, dec, &qdec_len, &qdec_pn)) {
+            fprintf(stderr, "FAIL: qos ccmp accepted tampered TID bit 3 (tid=%u)\n", tid);
+            return 1;
+        }
+        enc[24] ^= 0x08u;
+
+        /* Clearing QoS bit in FC[0] (trying to parse 26B QoS as 24B Data) MUST fail! */
+        enc[0] ^= 0x80u;
+        if (dde_ccmp_decrypt(tk, enc, qenc_len, dec, &qdec_len, &qdec_pn)) {
+            fprintf(stderr, "FAIL: qos ccmp accepted QoS-stripped FC (tid=%u)\n", tid);
+            return 1;
+        }
+        enc[0] ^= 0x80u;
+
+        /* Clearing ExtIV bit MUST fail! */
+        enc[29] &= (uint8_t)~0x20u;
+        if (dde_ccmp_decrypt(tk, enc, qenc_len, dec, &qdec_len, &qdec_pn)) {
+            fprintf(stderr, "FAIL: qos ccmp accepted missing ExtIV (tid=%u)\n", tid);
+            return 1;
+        }
+        enc[29] |= 0x20u;
+    }
+
+    /* 4-address WDS and +HTC/Order frames MUST be rejected by CCMP */
+    {
+        uint8_t bad_hdr[26];
+        memset(bad_hdr, 0, sizeof(bad_hdr));
+        bad_hdr[0] = 0x88;
+        bad_hdr[1] = 0x03; /* ToDS | FromDS (4-addr WDS) */
+        if (dde_ccmp_encrypt(tk, 0, 1, bad_hdr, plain, 32, enc, &dummy_len)) {
+            fprintf(stderr, "FAIL: ccmp_encrypt accepted 4-addr WDS\n");
+            return 1;
+        }
+        bad_hdr[1] = 0x82; /* Order/+HTC */
+        if (dde_ccmp_encrypt(tk, 0, 1, bad_hdr, plain, 32, enc, &dummy_len)) {
+            fprintf(stderr, "FAIL: ccmp_encrypt accepted +HTC/Order\n");
+            return 1;
+        }
+    }
+
     /* 1e. RFC 3394 AES Key Wrap / Unwrap boundary & tamper torture */
     uint8_t kw_in[256], kw_out[264], kw_dec[256];
     size_t kw_olen = 0, kw_dlen = 0;

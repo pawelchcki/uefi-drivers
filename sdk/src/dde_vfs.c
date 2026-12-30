@@ -201,22 +201,63 @@ void list_sort(void *priv, struct list_head *head, list_cmp_func_t cmp) {
     } while (swapped);
 }
 
+struct dde_vmap_entry {
+    struct dde_vmap_entry *next;
+    u8 *addr;
+    struct page **pages;
+    unsigned int count;
+};
+
+static struct dde_vmap_entry *g_vmap_list = NULL;
+
 void *vmap(struct page **pages, unsigned int count, unsigned long flags, unsigned long prot) {
     (void)flags; (void)prot;
     if (!pages || count == 0 || (size_t)count > SIZE_MAX / PAGE_SIZE) return NULL;
     u8 *buf = (u8 *)kmalloc((size_t)count * PAGE_SIZE, GFP_KERNEL);
     if (!buf) return NULL;
+    struct dde_vmap_entry *ent = (struct dde_vmap_entry *)kmalloc(sizeof(*ent), GFP_KERNEL);
+    struct page **pages_copy = (struct page **)kmalloc_array(count, sizeof(*pages_copy), GFP_KERNEL);
+    if (!ent || !pages_copy) {
+        kfree(pages_copy);
+        kfree(ent);
+        kfree(buf);
+        return NULL;
+    }
     for (unsigned int i = 0; i < count; i++) {
+        pages_copy[i] = pages[i];
         if (pages[i] && pages[i]->virt_addr) {
             memcpy(buf + (size_t)i * PAGE_SIZE, pages[i]->virt_addr, PAGE_SIZE);
         } else {
             memset(buf + (size_t)i * PAGE_SIZE, 0, PAGE_SIZE);
         }
     }
+    ent->addr = buf;
+    ent->pages = pages_copy;
+    ent->count = count;
+    ent->next = g_vmap_list;
+    g_vmap_list = ent;
     return buf;
 }
 
 void vunmap(const void *addr) {
+    if (!addr) return;
+    struct dde_vmap_entry **pp = &g_vmap_list;
+    while (*pp) {
+        struct dde_vmap_entry *ent = *pp;
+        if (ent->addr == addr) {
+            *pp = ent->next;
+            for (unsigned int i = 0; i < ent->count; i++) {
+                if (ent->pages[i] && ent->pages[i]->virt_addr) {
+                    memcpy(ent->pages[i]->virt_addr, ent->addr + (size_t)i * PAGE_SIZE, PAGE_SIZE);
+                }
+            }
+            kfree(ent->pages);
+            kfree(ent->addr);
+            kfree(ent);
+            return;
+        }
+        pp = &ent->next;
+    }
     kfree((void *)addr);
 }
 
@@ -483,22 +524,37 @@ void bio_trim(struct bio *bio, sector_t offset, sector_t size) {
     if (!bio) return;
     u64 skip = (u64)offset << SECTOR_SHIFT;
     u64 keep = (u64)size << SECTOR_SHIFT;
-    bio->bi_iter.bi_sector += offset;
-    bio->bi_iter.bi_size = (unsigned int)keep;
+    if (skip >= bio->bi_iter.bi_size) {
+        bio->bi_iter.bi_sector += offset;
+        bio->bi_iter.bi_size = 0;
+        bio->bi_iter.bi_idx = 0;
+        bio->bi_iter.bi_bvec_done = 0;
+        bio->bi_vcnt = 0;
+        return;
+    }
+    u64 avail_after_skip = (u64)bio->bi_iter.bi_size - skip;
+    if (keep > avail_after_skip) keep = avail_after_skip;
+
+    u64 total_skip = skip + (u64)bio->bi_iter.bi_bvec_done;
+    u64 rem = keep;
     unsigned short out = 0;
-    for (unsigned short i = 0; i < bio->bi_vcnt && keep > 0; i++) {
+    for (unsigned int i = bio->bi_iter.bi_idx; i < bio->bi_vcnt && rem > 0; i++) {
         struct bio_vec bv = bio->bi_io_vec[i];
-        if (skip >= bv.bv_len) {
-            skip -= bv.bv_len;
+        if (total_skip >= bv.bv_len) {
+            total_skip -= bv.bv_len;
             continue;
         }
-        bv.bv_offset += (unsigned int)skip;
-        bv.bv_len -= (unsigned int)skip;
-        skip = 0;
-        if (bv.bv_len > keep) bv.bv_len = (unsigned int)keep;
-        keep -= bv.bv_len;
+        bv.bv_offset += (unsigned int)total_skip;
+        bv.bv_len -= (unsigned int)total_skip;
+        total_skip = 0;
+        if (bv.bv_len > rem) bv.bv_len = (unsigned int)rem;
+        rem -= bv.bv_len;
         bio->bi_io_vec[out++] = bv;
     }
+    bio->bi_iter.bi_sector += offset;
+    bio->bi_iter.bi_size = (unsigned int)(keep - rem);
+    bio->bi_iter.bi_idx = 0;
+    bio->bi_iter.bi_bvec_done = 0;
     bio->bi_vcnt = out;
 }
 
@@ -525,38 +581,56 @@ unsigned int bio_add_vmalloc_chunk(struct bio *bio, void *vaddr, unsigned int le
 struct bio *bio_split(struct bio *bio, int sectors, gfp_t gfp, struct bio_set *bs) {
     if (!bio || sectors <= 0) return NULL;
     u64 split_bytes = (u64)sectors << SECTOR_SHIFT;
-    struct bio *split = bio_alloc_bioset(bio->bi_bdev, bio->bi_vcnt ? bio->bi_vcnt : 1,
+    if (split_bytes > bio->bi_iter.bi_size) split_bytes = bio->bi_iter.bi_size;
+    unsigned short rem_vecs = (bio->bi_iter.bi_idx < bio->bi_vcnt)
+        ? (unsigned short)(bio->bi_vcnt - bio->bi_iter.bi_idx) : 1u;
+    struct bio *split = bio_alloc_bioset(bio->bi_bdev, rem_vecs,
                                          bio->bi_opf, gfp, bs);
     if (!split) return NULL;
     split->bi_iter.bi_sector = bio->bi_iter.bi_sector;
-    u64 rem = split_bytes;
+    u64 head_rem = split_bytes;
+    u64 tail_rem = (u64)bio->bi_iter.bi_size - split_bytes;
+    unsigned int bvec_done = bio->bi_iter.bi_bvec_done;
     unsigned short out = 0;
-    for (unsigned short i = 0; i < bio->bi_vcnt; i++) {
+    for (unsigned int i = bio->bi_iter.bi_idx; i < bio->bi_vcnt && (head_rem > 0 || tail_rem > 0); i++) {
         struct bio_vec bv = bio->bi_io_vec[i];
-        if (rem > 0) {
-            if (bv.bv_len <= rem) {
+        if (bvec_done >= bv.bv_len) {
+            bvec_done -= bv.bv_len;
+            continue;
+        }
+        bv.bv_offset += bvec_done;
+        bv.bv_len -= bvec_done;
+        bvec_done = 0;
+        if (head_rem > 0) {
+            if (bv.bv_len <= head_rem) {
                 split->bi_io_vec[split->bi_vcnt++] = bv;
                 split->bi_iter.bi_size += bv.bv_len;
-                rem -= bv.bv_len;
+                head_rem -= bv.bv_len;
                 continue;
             } else {
                 struct bio_vec head = bv;
-                head.bv_len = (unsigned int)rem;
+                head.bv_len = (unsigned int)head_rem;
                 split->bi_io_vec[split->bi_vcnt++] = head;
                 split->bi_iter.bi_size += head.bv_len;
-                bv.bv_offset += (unsigned int)rem;
-                bv.bv_len -= (unsigned int)rem;
-                rem = 0;
+                bv.bv_offset += (unsigned int)head_rem;
+                bv.bv_len -= (unsigned int)head_rem;
+                head_rem = 0;
             }
         }
-        bio->bi_io_vec[out++] = bv;
+        if (tail_rem > 0) {
+            if (bv.bv_len > tail_rem) bv.bv_len = (unsigned int)tail_rem;
+            tail_rem -= bv.bv_len;
+            bio->bi_io_vec[out++] = bv;
+        }
     }
     bio->bi_vcnt = out;
-    bio->bi_iter.bi_sector += (sector_t)sectors;
+    bio->bi_iter.bi_sector += (sector_t)(split->bi_iter.bi_size >> SECTOR_SHIFT);
     if (bio->bi_iter.bi_size >= split->bi_iter.bi_size)
         bio->bi_iter.bi_size -= split->bi_iter.bi_size;
     else
         bio->bi_iter.bi_size = 0;
+    bio->bi_iter.bi_idx = 0;
+    bio->bi_iter.bi_bvec_done = 0;
     return split;
 }
 
@@ -964,6 +1038,10 @@ int iomap_read_folio(struct folio *folio, const struct iomap_ops *ops) {
     loff_t pos = folio_pos(folio);
     size_t fsize = folio_size(folio);
     u8 *base = (u8 *)folio_address(folio);
+    if (!base || pos < 0 || (u64)pos > (u64)MAX_LFS_FILESIZE - (u64)fsize) {
+        folio_end_read(folio, false);
+        return -EIO;
+    }
     size_t done = 0;
     int err = 0;
 
@@ -971,26 +1049,43 @@ int iomap_read_folio(struct folio *folio, const struct iomap_ops *ops) {
         struct iomap im, src;
         memset(&im, 0, sizeof(im));
         memset(&src, 0, sizeof(src));
-        int rc = ops->iomap_begin(inode, pos + (loff_t)done, (loff_t)(fsize - done), 0, &im, &src);
+        loff_t cur_pos = pos + (loff_t)done;
+        int rc = ops->iomap_begin(inode, cur_pos, (loff_t)(fsize - done), 0, &im, &src);
         if (rc != 0) { err = rc; break; }
-        u64 avail = (u64)((im.offset + (loff_t)im.length) - (pos + (loff_t)done));
+        if (im.offset < 0 || cur_pos < im.offset) {
+            if (ops->iomap_end) (void)ops->iomap_end(inode, cur_pos, 0, 0, 0, &im);
+            err = -EIO;
+            break;
+        }
+        u64 rel = (u64)cur_pos - (u64)im.offset;
+        if (rel >= im.length) {
+            if (ops->iomap_end) (void)ops->iomap_end(inode, cur_pos, 0, 0, 0, &im);
+            err = -EIO;
+            break;
+        }
+        u64 avail = im.length - rel;
         size_t chunk = (avail < (u64)(fsize - done)) ? (size_t)avail : (fsize - done);
         if (chunk == 0) {
-            if (ops->iomap_end) (void)ops->iomap_end(inode, pos + (loff_t)done, 0, 0, 0, &im);
+            if (ops->iomap_end) (void)ops->iomap_end(inode, cur_pos, 0, 0, 0, &im);
             err = -EIO;
             break;
         }
         if (im.type == IOMAP_MAPPED && im.addr != IOMAP_NULL_ADDR) {
-            u64 disk_off = im.addr + (u64)((pos + (loff_t)done) - im.offset);
-            rc = dde_host_block_read(disk_off, base + done, chunk);
-            if (rc != 0) err = rc;
+            if (rel > (~0ULL - im.addr)) {
+                err = -EIO;
+            } else {
+                u64 disk_off = im.addr + rel;
+                rc = dde_host_block_read(disk_off, base + done, chunk);
+                if (rc != 0) err = rc;
+            }
         } else if (im.type == IOMAP_INLINE && im.inline_data) {
-            size_t in_off = (size_t)((pos + (loff_t)done) - im.offset);
-            memcpy(base + done, (const u8 *)im.inline_data + in_off, chunk);
+            memcpy(base + done, (const u8 *)im.inline_data + (size_t)rel, chunk);
         } else {
             memset(base + done, 0, chunk);
         }
-        if (ops->iomap_end) (void)ops->iomap_end(inode, pos + (loff_t)done, (loff_t)chunk, (ssize_t)chunk, 0, &im);
+        if (ops->iomap_end) {
+            (void)ops->iomap_end(inode, cur_pos, (loff_t)chunk, err ? 0 : (ssize_t)chunk, 0, &im);
+        }
         if (err != 0) break;
         done += chunk;
     }
@@ -1015,11 +1110,30 @@ struct dde_folio_slot {
 static struct dde_folio_slot g_folio_cache[DDE_FOLIO_CACHE_SIZE];
 static u64 g_folio_tick = 1;
 
+static void folio_cache_evict_slot(struct dde_folio_slot *slot, bool invalidate) {
+    struct folio *f = slot->folio;
+    struct address_space *mapping = slot->mapping;
+    memset(slot, 0, sizeof(*slot));
+    if (!f) return;
+    if (mapping && mapping->a_ops) {
+        bool was_locked = folio_test_locked(f);
+        if (!was_locked) folio_lock(f);
+        if (invalidate && mapping->a_ops->invalidate_folio) {
+            mapping->a_ops->invalidate_folio(f, 0, folio_size(f));
+        } else if (mapping->a_ops->release_folio) {
+            (void)mapping->a_ops->release_folio(f, 0);
+        } else if (mapping->a_ops->invalidate_folio) {
+            mapping->a_ops->invalidate_folio(f, 0, folio_size(f));
+        }
+        if (!was_locked) folio_unlock(f);
+    }
+    folio_put(f);
+}
+
 static void folio_cache_clear(void) {
     for (size_t i = 0; i < DDE_FOLIO_CACHE_SIZE; i++) {
         if (g_folio_cache[i].folio) {
-            folio_put(g_folio_cache[i].folio);
-            memset(&g_folio_cache[i], 0, sizeof(g_folio_cache[i]));
+            folio_cache_evict_slot(&g_folio_cache[i], true);
         }
     }
 }
@@ -1028,8 +1142,7 @@ static void folio_cache_invalidate(struct address_space *mapping) {
     if (!mapping) return;
     for (size_t i = 0; i < DDE_FOLIO_CACHE_SIZE; i++) {
         if (g_folio_cache[i].folio && g_folio_cache[i].mapping == mapping) {
-            folio_put(g_folio_cache[i].folio);
-            memset(&g_folio_cache[i], 0, sizeof(g_folio_cache[i]));
+            folio_cache_evict_slot(&g_folio_cache[i], true);
         }
     }
 }
@@ -1038,8 +1151,7 @@ static void folio_cache_remove(struct folio *f) {
     if (!f) return;
     for (size_t i = 0; i < DDE_FOLIO_CACHE_SIZE; i++) {
         if (g_folio_cache[i].folio == f) {
-            folio_put(g_folio_cache[i].folio);
-            memset(&g_folio_cache[i], 0, sizeof(g_folio_cache[i]));
+            folio_cache_evict_slot(&g_folio_cache[i], true);
         }
     }
 }
@@ -1061,21 +1173,40 @@ static struct folio *folio_cache_lookup(struct address_space *mapping, pgoff_t i
 int filemap_add_folio(struct address_space *mapping, struct folio *folio, pgoff_t index, gfp_t gfp) {
     (void)gfp;
     if (!mapping || !folio) return -EINVAL;
-    folio->mapping = mapping;
-    folio->index = index;
+    size_t first_empty = DDE_FOLIO_CACHE_SIZE;
     size_t victim = DDE_FOLIO_CACHE_SIZE;
     u64 oldest = ~0ULL;
     for (size_t i = 0; i < DDE_FOLIO_CACHE_SIZE; i++) {
-        if (g_folio_cache[i].folio &&
-            g_folio_cache[i].mapping == mapping &&
-            g_folio_cache[i].index == index) {
-            return -EEXIST;
+        if (g_folio_cache[i].folio) {
+            if (g_folio_cache[i].mapping == mapping &&
+                g_folio_cache[i].index == index) {
+                return -EEXIST;
+            }
+            if (!folio_test_locked(g_folio_cache[i].folio) &&
+                g_folio_cache[i].lru_tick < oldest) {
+                oldest = g_folio_cache[i].lru_tick;
+                victim = i;
+            }
+        } else if (first_empty == DDE_FOLIO_CACHE_SIZE) {
+            first_empty = i;
         }
-        if (!g_folio_cache[i].folio) { victim = i; break; }
-        if (g_folio_cache[i].lru_tick < oldest) { oldest = g_folio_cache[i].lru_tick; victim = i; }
     }
+    if (first_empty < DDE_FOLIO_CACHE_SIZE) {
+        victim = first_empty;
+    } else if (victim == DDE_FOLIO_CACHE_SIZE) {
+        for (size_t i = 0; i < DDE_FOLIO_CACHE_SIZE; i++) {
+            if (g_folio_cache[i].lru_tick < oldest) {
+                oldest = g_folio_cache[i].lru_tick;
+                victim = i;
+            }
+        }
+    }
+    folio->mapping = mapping;
+    folio->index = index;
     if (victim < DDE_FOLIO_CACHE_SIZE) {
-        if (g_folio_cache[victim].folio) folio_put(g_folio_cache[victim].folio);
+        if (g_folio_cache[victim].folio) {
+            folio_cache_evict_slot(&g_folio_cache[victim], false);
+        }
         folio_get(folio);
         g_folio_cache[victim].folio = folio;
         g_folio_cache[victim].mapping = mapping;
@@ -1201,25 +1332,38 @@ static void put_folio_delayed(void *arg) {
 const char *page_get_link(struct dentry *dentry, struct inode *inode, struct delayed_call *callback) {
     (void)dentry;
     if (!inode || !inode->i_mapping) return ERR_PTR(-EINVAL);
+    loff_t isize = i_size_read(inode);
+    if (isize < 0 || (u64)isize >= PAGE_SIZE) return ERR_PTR(-ENAMETOOLONG);
     struct folio *f = read_mapping_folio(inode->i_mapping, 0, NULL);
     if (IS_ERR(f)) return ERR_CAST(f);
+    char *addr = (char *)folio_address(f);
+    if (!addr) {
+        folio_put(f);
+        return ERR_PTR(-EIO);
+    }
+    addr[isize] = '\0';
     set_delayed_call(callback, put_folio_delayed, f);
-    return (const char *)folio_address(f);
+    return addr;
 }
 
 const char *simple_get_link(struct dentry *dentry, struct inode *inode, struct delayed_call *callback) {
     (void)dentry; (void)callback;
-    return inode ? inode->i_link : ERR_PTR(-EINVAL);
+    if (!inode) return ERR_PTR(-EINVAL);
+    return inode->i_link ? inode->i_link : ERR_PTR(-EIO);
 }
 
 int page_readlink(struct dentry *dentry, char *buffer, int buflen) {
+    if (!buffer || buflen < 0) return -EINVAL;
     struct delayed_call done = { NULL, NULL };
     struct inode *inode = d_inode(dentry);
     if (!inode || !inode->i_op || !inode->i_op->get_link) return -EINVAL;
     const char *link = inode->i_op->get_link(dentry, inode, &done);
-    if (IS_ERR(link)) return (int)PTR_ERR(link);
+    if (IS_ERR_OR_NULL(link)) {
+        if (!IS_ERR(link)) do_delayed_call(&done);
+        return IS_ERR(link) ? (int)PTR_ERR(link) : -EIO;
+    }
     size_t len = strlen(link);
-    if ((int)len > buflen) len = (size_t)buflen;
+    if ((size_t)buflen < len) len = (size_t)buflen;
     memcpy(buffer, link, len);
     do_delayed_call(&done);
     return (int)len;
@@ -1379,7 +1523,7 @@ int unregister_filesystem(struct file_system_type *fs) {
 }
 
 int sb_set_blocksize(struct super_block *sb, int size) {
-    if (!sb || size < 512 || size > 65536 || (size & (size - 1)) != 0) return 0;
+    if (!sb || size < 512 || size > (int)PAGE_SIZE || (size & (size - 1)) != 0) return 0;
     unsigned char bits = 0;
     int s = size;
     while (s > 1) { s >>= 1; bits++; }
@@ -1393,6 +1537,7 @@ int sb_min_blocksize(struct super_block *sb, int size) {
     if (!sb) return 0;
     int minsize = (int)bdev_logical_block_size(sb->s_bdev);
     if (size < minsize) size = minsize;
+    if (size > (int)PAGE_SIZE) return 0;
     return sb_set_blocksize(sb, size);
 }
 
@@ -1469,10 +1614,10 @@ void kill_block_super(struct super_block *sb) {
         dput(sb->s_root);
         sb->s_root = NULL;
     }
+    folio_cache_clear();
     if (sb->s_op && sb->s_op->put_super) {
         sb->s_op->put_super(sb);
     }
-    folio_cache_clear();
     bh_cache_clear();
 }
 
@@ -1504,8 +1649,19 @@ struct dentry *dde_vfs_lookup_rel(struct dentry *base, const char *path) {
         const char *seg = p;
         while (*p && *p != '/') p++;
         size_t slen = (size_t)(p - seg);
-        if (slen == 1 && seg[0] == '.') continue;
+        bool must_be_dir = (*p == '/');
+        if (slen == 1 && seg[0] == '.') {
+            if (!d_inode(cur) || !S_ISDIR(d_inode(cur)->i_mode)) {
+                dput(cur);
+                return ERR_PTR(-ENOTDIR);
+            }
+            continue;
+        }
         if (slen == 2 && seg[0] == '.' && seg[1] == '.') {
+            if (!d_inode(cur) || !S_ISDIR(d_inode(cur)->i_mode)) {
+                dput(cur);
+                return ERR_PTR(-ENOTDIR);
+            }
             if (cur != base && cur->d_parent) {
                 struct dentry *par = dget(cur->d_parent);
                 dput(cur);
@@ -1537,14 +1693,24 @@ struct dentry *dde_vfs_lookup_rel(struct dentry *base, const char *path) {
         }
         dput(cur);
         cur = child;
+        if (must_be_dir && (!d_inode(cur) || !S_ISDIR(d_inode(cur)->i_mode))) {
+            dput(cur);
+            return ERR_PTR(-ENOTDIR);
+        }
     }
     return cur;
 }
 
-static struct dentry *resolve_path_depth(const char *path, bool follow_last, int depth) {
+#define DDE_VFS_MAX_SYMLINKS 40
+
+static struct dentry *resolve_path_from(struct dentry *base, const char *path,
+                                        bool follow_last, int *total_links, int nest_depth) {
     struct dentry *root = g_mount_root ? g_mount_root : (g_sb ? g_sb->s_root : NULL);
-    if (!g_sb || !root || !path || depth > 8) return ERR_PTR(-ELOOP);
-    struct dentry *cur = dget(root);
+    if (!g_sb || !root || !base || !path) return ERR_PTR(-EINVAL);
+    if (nest_depth > DDE_VFS_MAX_SYMLINKS) return ERR_PTR(-ELOOP);
+    if (path[0] == '\0') return ERR_PTR(-ENOENT);
+
+    struct dentry *cur = (path[0] == '/') ? dget(root) : dget(base);
     const char *p = path;
 
     while (*p) {
@@ -1553,13 +1719,24 @@ static struct dentry *resolve_path_depth(const char *path, bool follow_last, int
         const char *seg = p;
         while (*p && *p != '/') p++;
         size_t slen = (size_t)(p - seg);
+        bool must_be_dir = (*p == '/');
         bool is_last = true;
         for (const char *q = p; *q; q++) {
             if (*q != '/') { is_last = false; break; }
         }
 
-        if (slen == 1 && seg[0] == '.') continue;
+        if (slen == 1 && seg[0] == '.') {
+            if (!d_inode(cur) || !S_ISDIR(d_inode(cur)->i_mode)) {
+                dput(cur);
+                return ERR_PTR(-ENOTDIR);
+            }
+            continue;
+        }
         if (slen == 2 && seg[0] == '.' && seg[1] == '.') {
+            if (!d_inode(cur) || !S_ISDIR(d_inode(cur)->i_mode)) {
+                dput(cur);
+                return ERR_PTR(-ENOTDIR);
+            }
             if (cur != root && cur->d_parent) {
                 struct dentry *par = dget(cur->d_parent);
                 dput(cur);
@@ -1592,44 +1769,70 @@ static struct dentry *resolve_path_depth(const char *path, bool follow_last, int
             return ERR_PTR(-ENOENT);
         }
 
-        if (S_ISLNK(d_inode(child)->i_mode) && (!is_last || follow_last)) {
+        if (S_ISLNK(d_inode(child)->i_mode) && (!is_last || follow_last || must_be_dir)) {
+            if (++(*total_links) > DDE_VFS_MAX_SYMLINKS) {
+                dput(child);
+                dput(cur);
+                return ERR_PTR(-ELOOP);
+            }
             struct inode *li = d_inode(child);
             struct delayed_call done = { NULL, NULL };
             const char *target = (li->i_op && li->i_op->get_link)
                 ? li->i_op->get_link(child, li, &done)
                 : ERR_PTR(-EOPNOTSUPP);
-            if (IS_ERR(target)) {
+            if (IS_ERR_OR_NULL(target)) {
+                int err = IS_ERR(target) ? (int)PTR_ERR(target) : -EIO;
+                if (!IS_ERR(target)) do_delayed_call(&done);
                 dput(child);
                 dput(cur);
-                return ERR_CAST(target);
+                return ERR_PTR(err);
             }
-            char next_path[1024];
             size_t tlen = strlen(target);
-            if (target[0] == '/') {
-                if (tlen >= sizeof(next_path)) { do_delayed_call(&done); dput(child); dput(cur); return ERR_PTR(-ENAMETOOLONG); }
-                memcpy(next_path, target, tlen + 1);
-            } else {
-                /* Relative symlink: combine parent prefix + target */
-                size_t prefix_len = (size_t)(seg - path);
-                if (prefix_len + tlen + 2 >= sizeof(next_path)) {
-                    do_delayed_call(&done); dput(child); dput(cur); return ERR_PTR(-ENAMETOOLONG);
-                }
-                memcpy(next_path, path, prefix_len);
-                memcpy(next_path + prefix_len, target, tlen);
-                next_path[prefix_len + tlen] = '\0';
+            if (tlen >= PATH_MAX) {
+                do_delayed_call(&done);
+                dput(child);
+                dput(cur);
+                return ERR_PTR(-ENAMETOOLONG);
             }
+            char *target_copy = (char *)kmalloc(tlen + 1, GFP_KERNEL);
+            if (!target_copy) {
+                do_delayed_call(&done);
+                dput(child);
+                dput(cur);
+                return ERR_PTR(-ENOMEM);
+            }
+            memcpy(target_copy, target, tlen + 1);
             do_delayed_call(&done);
             dput(child);
+
+            struct dentry *next_base = (target_copy[0] == '/') ? root : cur;
+            struct dentry *resolved = resolve_path_from(next_base, target_copy, true,
+                                                        total_links, nest_depth + 1);
+            kfree(target_copy);
             dput(cur);
-            cur = resolve_path_depth(next_path, true, depth + 1);
-            if (IS_ERR(cur)) return cur;
+            if (IS_ERR(resolved)) return resolved;
+            cur = resolved;
+            if (must_be_dir && (!d_inode(cur) || !S_ISDIR(d_inode(cur)->i_mode))) {
+                dput(cur);
+                return ERR_PTR(-ENOTDIR);
+            }
             continue;
         }
 
         dput(cur);
         cur = child;
+        if (must_be_dir && (!d_inode(cur) || !S_ISDIR(d_inode(cur)->i_mode))) {
+            dput(cur);
+            return ERR_PTR(-ENOTDIR);
+        }
     }
     return cur;
+}
+
+static struct dentry *resolve_path_depth(const char *path, bool follow_last, int depth) {
+    struct dentry *root = g_mount_root ? g_mount_root : (g_sb ? g_sb->s_root : NULL);
+    int total_links = depth;
+    return resolve_path_from(root, path, follow_last, &total_links, depth);
 }
 
 /* ---- DDE VFS ABI implementation ---- */
@@ -1884,9 +2087,10 @@ int32_t dde_vfs_readlink(const char *path, char *out_buf, size_t buf_cap) {
     }
     struct delayed_call done = { NULL, NULL };
     const char *link = i->i_op->get_link(d, i, &done);
-    if (IS_ERR(link)) {
+    if (IS_ERR_OR_NULL(link)) {
+        if (!IS_ERR(link)) do_delayed_call(&done);
         dput(d);
-        return (int32_t)PTR_ERR(link);
+        return IS_ERR(link) ? (int32_t)PTR_ERR(link) : -EIO;
     }
     size_t len = strlen(link);
     if (len >= buf_cap) {

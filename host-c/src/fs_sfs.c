@@ -6,6 +6,10 @@
 
 #define UDRV_SFS_MAX_PATH 1024u
 
+#ifndef EFI_WARN_DELETE_FAILURE
+#define EFI_WARN_DELETE_FAILURE 1ULL
+#endif
+
 static const EFI_GUID g_sfs_guid       = EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID;
 static const EFI_GUID g_file_info_guid = EFI_FILE_INFO_GUID;
 static const EFI_GUID g_fs_info_guid   = EFI_FILE_SYSTEM_INFO_GUID;
@@ -39,27 +43,64 @@ static int guid_eq(const EFI_GUID *a, const EFI_GUID *b)
     return a && b && memcmp(a, b, sizeof(EFI_GUID)) == 0;
 }
 
+static void decode_utf8_char(const uint8_t **pp, uint32_t *out_cp)
+{
+    const uint8_t *p = *pp;
+    uint8_t b0 = p[0];
+    if (b0 < 0x80u) {
+        *out_cp = b0;
+        *pp = p + 1;
+        return;
+    }
+    /* 2-byte UTF-8: 0xC2..0xDF (rejects overlong 0xC0..0xC1) */
+    if (b0 >= 0xC2u && b0 <= 0xDFu && (p[1] & 0xC0u) == 0x80u) {
+        *out_cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(p[1] & 0x3Fu);
+        *pp = p + 2;
+        return;
+    }
+    /* 3-byte UTF-8: reject overlong (< 0x800) and UTF-16 surrogates (0xD800..0xDFFF) */
+    if ((b0 & 0xF0u) == 0xE0u &&
+        (p[1] & 0xC0u) == 0x80u && (p[2] & 0xC0u) == 0x80u) {
+        uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12) |
+                      ((uint32_t)(p[1] & 0x3Fu) << 6) |
+                      (uint32_t)(p[2] & 0x3Fu);
+        if (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) {
+            *out_cp = cp;
+            *pp = p + 3;
+            return;
+        }
+        *out_cp = 0xFFFDu;
+        *pp = p + 1;
+        return;
+    }
+    /* 4-byte UTF-8: reject overlong (< 0x10000) and > 0x10FFFF; non-BMP maps to U+FFFD in UCS-2 */
+    if (b0 >= 0xF0u && b0 <= 0xF4u &&
+        (p[1] & 0xC0u) == 0x80u && (p[2] & 0xC0u) == 0x80u && (p[3] & 0xC0u) == 0x80u) {
+        uint32_t cp = ((uint32_t)(b0 & 0x07u) << 18) |
+                      ((uint32_t)(p[1] & 0x3Fu) << 12) |
+                      ((uint32_t)(p[2] & 0x3Fu) << 6) |
+                      (uint32_t)(p[3] & 0x3Fu);
+        if (cp >= 0x10000u && cp <= 0x10FFFFu) {
+            *out_cp = 0xFFFDu;
+            *pp = p + 4;
+            return;
+        }
+        *out_cp = 0xFFFDu;
+        *pp = p + 1;
+        return;
+    }
+    *out_cp = 0xFFFDu;
+    *pp = p + 1;
+}
+
 static size_t utf8_to_ucs2(const char *src, CHAR16 *dst, size_t max_chars)
 {
     size_t out = 0;
     const uint8_t *p = (const uint8_t *)src;
     while (p && *p && out + 1u < max_chars) {
         uint32_t cp = 0;
-        if (p[0] < 0x80u) {
-            cp = p[0];
-            p += 1;
-        } else if ((p[0] & 0xE0u) == 0xC0u && (p[1] & 0xC0u) == 0x80u) {
-            cp = ((uint32_t)(p[0] & 0x1Fu) << 6) | (uint32_t)(p[1] & 0x3Fu);
-            p += 2;
-        } else if ((p[0] & 0xF0u) == 0xE0u && (p[1] & 0xC0u) == 0x80u && (p[2] & 0xC0u) == 0x80u) {
-            cp = ((uint32_t)(p[0] & 0x0Fu) << 12) | ((uint32_t)(p[1] & 0x3Fu) << 6) |
-                 (uint32_t)(p[2] & 0x3Fu);
-            p += 3;
-        } else {
-            cp = '?';
-            p += 1;
-        }
-        dst[out++] = (CHAR16)(cp <= 0xFFFFu ? cp : '?');
+        decode_utf8_char(&p, &cp);
+        dst[out++] = (CHAR16)(cp <= 0xFFFFu ? cp : 0xFFFDu);
     }
     if (max_chars > 0) {
         dst[out] = 0;
@@ -72,10 +113,8 @@ static size_t utf8_ucs2_len(const char *src)
     size_t out = 0;
     const uint8_t *p = (const uint8_t *)src;
     while (p && *p) {
-        if (p[0] < 0x80u) p += 1;
-        else if ((p[0] & 0xE0u) == 0xC0u && (p[1] & 0xC0u) == 0x80u) p += 2;
-        else if ((p[0] & 0xF0u) == 0xE0u && (p[1] & 0xC0u) == 0x80u && (p[2] & 0xC0u) == 0x80u) p += 3;
-        else p += 1;
+        uint32_t cp = 0;
+        decode_utf8_char(&p, &cp);
         out++;
     }
     return out;
@@ -268,11 +307,19 @@ static EFI_STATUS EFIAPI sfs_file_open(EFI_FILE_PROTOCOL *This, EFI_FILE_PROTOCO
 {
     (void)Attributes;
     struct udrv_sfs_file *self = (struct udrv_sfs_file *)This;
-    if (!self || !self->sfs || !NewHandle) {
+    if (!self || !self->sfs || !NewHandle || !FileName) {
+        return EFI_INVALID_PARAMETER;
+    }
+    if (!(OpenMode & EFI_FILE_MODE_READ) ||
+        (OpenMode & ~(EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE))) {
         return EFI_INVALID_PARAMETER;
     }
     if (OpenMode & (EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE)) {
         return EFI_WRITE_PROTECTED;
+    }
+    int is_abs = (FileName[0] == (CHAR16)'\\' || FileName[0] == (CHAR16)'/');
+    if (self->stat.type != DDE_FS_TYPE_DIR && !is_abs) {
+        return EFI_INVALID_PARAMETER;
     }
     char target[UDRV_SFS_MAX_PATH];
     const char *base = (self->stat.type == DDE_FS_TYPE_DIR) ? self->path : "/";
@@ -309,7 +356,7 @@ static EFI_STATUS EFIAPI sfs_file_close(EFI_FILE_PROTOCOL *This)
 static EFI_STATUS EFIAPI sfs_file_delete(EFI_FILE_PROTOCOL *This)
 {
     (void)sfs_file_close(This);
-    return EFI_WRITE_PROTECTED;
+    return EFI_WARN_DELETE_FAILURE;
 }
 
 static EFI_STATUS EFIAPI sfs_file_read(EFI_FILE_PROTOCOL *This, UINTN *BufferSize, void *Buffer)

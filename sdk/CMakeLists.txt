@@ -34,6 +34,21 @@ target_compile_options(dde_torture_test PRIVATE
 add_test(NAME adversarial_crypto_elf_torture COMMAND dde_torture_test)
 set_tests_properties(adversarial_crypto_elf_torture PROPERTIES LABELS "unit;stress;security")
 
+# Native guard-page torture test for host-c allocator/IOMMU, PCI BARs, and PE/ELF self-relocator
+add_executable(host_pci_reloc_torture_test
+    ../tests/adversarial_host_pci_reloc_test.c
+)
+target_include_directories(host_pci_reloc_torture_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../host-c/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../host-c/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../abi"
+)
+target_compile_options(host_pci_reloc_torture_test PRIVATE
+    -std=gnu11 -O2 -Wall -Wextra
+)
+add_test(NAME adversarial_host_pci_reloc COMMAND host_pci_reloc_torture_test)
+set_tests_properties(adversarial_host_pci_reloc PROPERTIES LABELS "unit;stress;security")
+
 # Native guard-page torture test for dde_core.c (requires upstream Linux bitfield.h staged by udrv_modules)
 set(_have_dde_core_torture FALSE)
 
@@ -86,9 +101,14 @@ if(UEFI_DRIVERS_LINUX_SRC AND EXISTS "${UEFI_DRIVERS_LINUX_SRC}/drivers/net")
     add_library(dde_core_torture_kern STATIC
         src/dde_core.c
         src/dde_fiber.S
+        src/dde_mac80211.c
+        src/dde_wpa2.c
+        src/dde_sim80211.c
+        src/dde_virtio_bus.c
         tests/dde_core_torture_kernel.c
     )
     add_dependencies(dde_core_torture_kern udrv_modules)
+    target_compile_definitions(dde_core_torture_kern PRIVATE DDE_TEST_MAC80211)
     target_include_directories(dde_core_torture_kern PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/../abi"

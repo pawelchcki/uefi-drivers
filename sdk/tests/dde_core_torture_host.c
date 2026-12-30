@@ -185,6 +185,28 @@ static void mock_log(void *ctx, uint32_t lvl, const char *msg, size_t len) {
     (void)ctx; (void)lvl; (void)msg; (void)len;
 }
 
+static size_t g_rx_count = 0;
+static size_t g_rx_last_len = 0;
+static uint8_t g_rx_last_buf[16384];
+
+static void mock_rx_packet(void *ctx, const uint8_t *frame, size_t len) {
+    (void)ctx;
+    g_rx_count++;
+    g_rx_last_len = len;
+    if (frame && len > 0) {
+        size_t cp = len <= sizeof(g_rx_last_buf) ? len : sizeof(g_rx_last_buf);
+        memcpy(g_rx_last_buf, frame, cp);
+    }
+}
+
+void torture_rx_reset(void) {
+    g_rx_count = 0;
+    g_rx_last_len = 0;
+}
+size_t torture_rx_count(void) { return g_rx_count; }
+size_t torture_rx_last_len(void) { return g_rx_last_len; }
+const uint8_t *torture_rx_last_buf(void) { return g_rx_last_buf; }
+
 extern int32_t dde_module_entry(const struct dde_host_ops *ops, struct dde_driver_api *api);
 extern int torture_run_all(void);
 
@@ -199,6 +221,7 @@ int main(void) {
     ops.time_us     = mock_time_us;
     ops.stall_us    = mock_stall_us;
     ops.log         = mock_log;
+    ops.rx_packet   = mock_rx_packet;
 
     struct dde_driver_api api;
     memset(&api, 0, sizeof(api));

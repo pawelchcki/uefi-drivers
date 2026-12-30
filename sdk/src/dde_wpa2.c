@@ -368,12 +368,21 @@ bool dde_aes128_key_unwrap(const uint8_t kek[16],
 }
 
 /* ==========================================================================
- * IEEE 802.11i AES-CCMP-128 (24-byte non-QoS 802.11 MAC header)
+ * IEEE 802.11i AES-CCMP-128 (24-byte Data & 26-byte QoS Data MAC headers)
  * ========================================================================== */
-static void ccmp_build_nonce_and_aad(const uint8_t hdr[24], uint64_t pn,
-                                     uint8_t nonce[13], uint8_t aad[22]) {
-    /* Nonce: priority(0) | A2[6] | PN5..PN0 (big-endian) */
-    nonce[0] = 0x00;
+static bool ccmp_hdr_info(const uint8_t *hdr, size_t *hdr_len_out) {
+    /* Reject 4-address WDS (ToDS=1 && FromDS=1) and +HTC/Order frames */
+    if ((hdr[1] & 0x03u) == 0x03u || (hdr[1] & 0x80u) != 0) return false;
+    bool is_qos = ((hdr[0] & 0x8Cu) == 0x88u); /* Type=Data(0x08), QoS bit(0x80) */
+    *hdr_len_out = is_qos ? 26u : 24u;
+    return true;
+}
+
+static void ccmp_build_nonce_and_aad(const uint8_t *hdr, size_t hdr_len, uint64_t pn,
+                                     uint8_t nonce[13], uint8_t aad[24], size_t *aad_len_out) {
+    bool is_qos = (hdr_len == 26u);
+    /* Nonce: priority(TID for QoS, 0 otherwise) | A2[6] | PN5..PN0 (big-endian) */
+    nonce[0] = is_qos ? (uint8_t)(hdr[24] & 0x0Fu) : 0x00u;
     wpa_memcpy(nonce + 1, hdr + 10, 6);
     nonce[7]  = (uint8_t)(pn >> 40);
     nonce[8]  = (uint8_t)(pn >> 32);
@@ -382,13 +391,21 @@ static void ccmp_build_nonce_and_aad(const uint8_t hdr[24], uint64_t pn,
     nonce[11] = (uint8_t)(pn >> 8);
     nonce[12] = (uint8_t)(pn);
 
-    /* AAD (22 bytes for 3-address non-QoS data frame):
-     * Masked FC[2] | A1[6] | A2[6] | A3[6] | Masked SC[2] */
+    /* AAD (22 bytes for non-QoS, 24 bytes for QoS 3-address data frame):
+     * Masked FC[2] | A1[6] | A2[6] | A3[6] | Masked SC[2] [| Masked QC[2]] */
     aad[0] = hdr[0] & 0x8Fu;           /* mask subtype bits 4..6 (for data frames) */
     aad[1] = (hdr[1] & 0xC7u) | 0x40u; /* mask retry/pwr/moredata, force Protected=1 */
     wpa_memcpy(aad + 2, hdr + 4, 18);  /* A1, A2, A3 */
     aad[20] = hdr[22] & 0x0Fu;         /* fragment number only, seq=0 */
     aad[21] = 0x00;
+    if (is_qos) {
+        /* IEEE 802.11-2020 12.5.3.3.3: keep TID bits 0..3, zero bits 4..15 */
+        aad[22] = hdr[24] & 0x0Fu;
+        aad[23] = 0x00;
+        *aad_len_out = 24u;
+    } else {
+        *aad_len_out = 22u;
+    }
 }
 
 static void ccmp_cbc_step(const uint8_t tk[16], uint8_t x[16], uint8_t b[16]) {
@@ -397,7 +414,8 @@ static void ccmp_cbc_step(const uint8_t tk[16], uint8_t x[16], uint8_t b[16]) {
 }
 
 static void ccmp_cbc_mac(const uint8_t tk[16], const uint8_t nonce[13],
-                         const uint8_t aad[22], const uint8_t *plain, size_t len,
+                         const uint8_t *aad, size_t aad_len,
+                         const uint8_t *plain, size_t len,
                          uint8_t mic[8]) {
     uint8_t x[16], b[16];
     /* B_0: Flags=0x59 (Adata=1, M'=3 -> 8B MIC, L'=1 -> 2B len) | Nonce[13] | len_be16 */
@@ -407,14 +425,14 @@ static void ccmp_cbc_mac(const uint8_t tk[16], const uint8_t nonce[13],
     b[15] = (uint8_t)(len);
     dde_aes128_encrypt(tk, b, x);
 
-    /* AAD blocks: 2B length (22 = 0x0016) + 22B AAD = 24B -> 2 padded 16B blocks */
+    /* AAD blocks: 2B length (22 or 24) + aad_len bytes -> 2 padded 16B blocks */
     wpa_memset(b, 0, 16);
-    b[1] = 22u;
+    b[1] = (uint8_t)aad_len;
     wpa_memcpy(b + 2, aad, 14);
     ccmp_cbc_step(tk, x, b);
 
     wpa_memset(b, 0, 16);
-    wpa_memcpy(b, aad + 14, 8);
+    wpa_memcpy(b, aad + 14, aad_len - 14);
     ccmp_cbc_step(tk, x, b);
 
     /* Plaintext blocks */
@@ -452,13 +470,18 @@ bool dde_ccmp_encrypt(const uint8_t tk[16], uint8_t key_id, uint64_t pn,
                       const uint8_t hdr[24],
                       const uint8_t *plain, size_t plain_len,
                       uint8_t *out_frame, size_t *out_len) {
+    if (!tk || !hdr || !out_frame || (!plain && plain_len > 0)) return false;
     if (plain_len > 2312) return false;
-    uint8_t nonce[13], aad[22], raw_mic[8], enc_mic[8];
-    wpa_memcpy(out_frame, hdr, 24);
+    size_t hdr_len = 24u;
+    if (!ccmp_hdr_info(hdr, &hdr_len)) return false;
+
+    uint8_t nonce[13], aad[24], raw_mic[8], enc_mic[8];
+    size_t aad_len = 0;
+    wpa_memcpy(out_frame, hdr, hdr_len);
     out_frame[1] |= 0x40u; /* Protected Frame bit */
 
     /* 8-byte CCMP header: PN0, PN1, 0, ExtIV(0x20)|(key_id<<6), PN2, PN3, PN4, PN5 */
-    uint8_t *ccmp = out_frame + 24;
+    uint8_t *ccmp = out_frame + hdr_len;
     ccmp[0] = (uint8_t)(pn);
     ccmp[1] = (uint8_t)(pn >> 8);
     ccmp[2] = 0x00;
@@ -468,11 +491,11 @@ bool dde_ccmp_encrypt(const uint8_t tk[16], uint8_t key_id, uint64_t pn,
     ccmp[6] = (uint8_t)(pn >> 32);
     ccmp[7] = (uint8_t)(pn >> 40);
 
-    ccmp_build_nonce_and_aad(out_frame, pn, nonce, aad);
-    ccmp_cbc_mac(tk, nonce, aad, plain, plain_len, raw_mic);
-    ccmp_ctr_crypt(tk, nonce, plain, out_frame + 32, plain_len, raw_mic, enc_mic);
-    wpa_memcpy(out_frame + 32 + plain_len, enc_mic, 8);
-    if (out_len) *out_len = 24 + 8 + plain_len + 8;
+    ccmp_build_nonce_and_aad(out_frame, hdr_len, pn, nonce, aad, &aad_len);
+    ccmp_cbc_mac(tk, nonce, aad, aad_len, plain, plain_len, raw_mic);
+    ccmp_ctr_crypt(tk, nonce, plain, out_frame + hdr_len + 8, plain_len, raw_mic, enc_mic);
+    wpa_memcpy(out_frame + hdr_len + 8 + plain_len, enc_mic, 8);
+    if (out_len) *out_len = hdr_len + 8 + plain_len + 8;
     return true;
 }
 
@@ -480,9 +503,14 @@ bool dde_ccmp_decrypt(const uint8_t tk[16],
                       const uint8_t *enc_frame, size_t enc_len,
                       uint8_t *out_frame, size_t *out_len,
                       uint64_t *out_pn) {
+    if (!tk || !enc_frame || !out_frame) return false;
     if (enc_len < 24 + 8 + 8) return false;
     if (!(enc_frame[1] & 0x40u)) return false;
-    const uint8_t *ccmp = enc_frame + 24;
+    size_t hdr_len = 24u;
+    if (!ccmp_hdr_info(enc_frame, &hdr_len)) return false;
+    if (enc_len < hdr_len + 8 + 8) return false;
+
+    const uint8_t *ccmp = enc_frame + hdr_len;
     if (!(ccmp[3] & 0x20u)) return false; /* ExtIV must be set */
 
     uint64_t pn = ((uint64_t)ccmp[0]) |
@@ -491,19 +519,20 @@ bool dde_ccmp_decrypt(const uint8_t tk[16],
                   ((uint64_t)ccmp[5] << 24) |
                   ((uint64_t)ccmp[6] << 32) |
                   ((uint64_t)ccmp[7] << 40);
-    size_t plain_len = enc_len - 24 - 8 - 8;
+    size_t plain_len = enc_len - hdr_len - 8 - 8;
     if (plain_len > 2312) return false;
 
-    uint8_t nonce[13], aad[22], dec_mic[8], calc_mic[8];
-    ccmp_build_nonce_and_aad(enc_frame, pn, nonce, aad);
-    ccmp_ctr_crypt(tk, nonce, enc_frame + 32, out_frame + 24, plain_len,
-                   enc_frame + 32 + plain_len, dec_mic);
-    ccmp_cbc_mac(tk, nonce, aad, out_frame + 24, plain_len, calc_mic);
+    uint8_t nonce[13], aad[24], dec_mic[8], calc_mic[8];
+    size_t aad_len = 0;
+    ccmp_build_nonce_and_aad(enc_frame, hdr_len, pn, nonce, aad, &aad_len);
+    ccmp_ctr_crypt(tk, nonce, enc_frame + hdr_len + 8, out_frame + hdr_len, plain_len,
+                   enc_frame + hdr_len + 8 + plain_len, dec_mic);
+    ccmp_cbc_mac(tk, nonce, aad, aad_len, out_frame + hdr_len, plain_len, calc_mic);
     if (wpa_memcmp_ct(dec_mic, calc_mic, 8) != 0) return false;
 
-    wpa_memcpy(out_frame, enc_frame, 24);
+    wpa_memcpy(out_frame, enc_frame, hdr_len);
     out_frame[1] &= (uint8_t)~0x40u;
-    if (out_len) *out_len = 24 + plain_len;
+    if (out_len) *out_len = hdr_len + plain_len;
     if (out_pn) *out_pn = pn;
     return true;
 }
