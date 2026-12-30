@@ -48,6 +48,7 @@ struct udrv_rx_ring {
 struct udrv_host_state {
     EFI_BOOT_SERVICES   *bs;
     EFI_PCI_IO_PROTOCOL *pci_io;
+    const struct udrv_block_dev *block_dev;
     udrv_log_fn          log_fn;
     void                *log_ctx;
     udrv_fw_fn           fw_fn;
@@ -87,6 +88,17 @@ struct udrv_net {
     EFI_SIMPLE_NETWORK_PROTOCOL *snp;
     uint8_t                      snp_tx_buf[2048];
 };
+
+struct udrv_fs {
+    struct udrv_module    mod;
+    struct udrv_block_dev dev;
+    int                   mounted;
+    void                 *sfs_instance;
+};
+
+extern int32_t udrv_sfs_install_internal(EFI_BOOT_SERVICES *bs, struct udrv_fs *fs,
+                                         EFI_HANDLE *inout_handle, void **out_instance);
+extern int32_t udrv_sfs_uninstall_internal(void *instance);
 
 static const EFI_GUID g_host_snp_guid = EFI_SIMPLE_NETWORK_PROTOCOL_GUID;
 
@@ -544,6 +556,39 @@ static int32_t UDRV_SYSV_ABI host_read_firmware(void *ctx, const char *name,
     return 0;
 }
 
+static int32_t UDRV_SYSV_ABI host_block_info(void *ctx, uint64_t *out_byte_size,
+                                             uint32_t *out_block_size)
+{
+    struct udrv_host_state *st = (struct udrv_host_state *)ctx;
+    if (!st || !st->block_dev) {
+        return -19; /* -ENODEV */
+    }
+    if (out_byte_size) {
+        *out_byte_size = st->block_dev->byte_size;
+    }
+    if (out_block_size) {
+        *out_block_size = st->block_dev->block_size;
+    }
+    return 0;
+}
+
+static int32_t UDRV_SYSV_ABI host_block_read(void *ctx, uint64_t byte_offset,
+                                             void *buf, size_t len)
+{
+    struct udrv_host_state *st = (struct udrv_host_state *)ctx;
+    if (!st || !st->block_dev) {
+        return -19;
+    }
+    return udrv_block_read(st->bs, st->block_dev, byte_offset, buf, len);
+}
+
+static int32_t UDRV_SYSV_ABI host_block_write(void *ctx, uint64_t byte_offset,
+                                              const void *buf, size_t len)
+{
+    (void)ctx; (void)byte_offset; (void)buf; (void)len;
+    return -30; /* -EROFS (read-only milestone) */
+}
+
 static void make_pci_desc(const struct udrv_pci_dev *pci, struct dde_pci_desc *desc)
 {
     memset(desc, 0, sizeof(*desc));
@@ -626,7 +671,7 @@ static int init_module_inplace(struct udrv_module *mod,
 
     mod->ops = (struct dde_host_ops){
         .abi_version = UEFI_DRIVERS_ABI_VERSION,
-        .flags = DDE_HOST_FLAG_DMA_ADDR,
+        .flags = DDE_HOST_FLAG_DMA_ADDR | DDE_HOST_FLAG_BLOCK_IO,
         .ctx = &mod->state,
         .log = host_log,
         .alloc_pages = host_alloc_pages,
@@ -641,12 +686,15 @@ static int init_module_inplace(struct udrv_module *mod,
         .rx_packet = host_rx_packet,
         .read_firmware = host_read_firmware,
         .dma_addr = host_dma_addr,
+        .block_info = host_block_info,
+        .block_read = host_block_read,
+        .block_write = host_block_write,
     };
 
     dde_entry_fn entry = (dde_entry_fn)mod->elf.entry_addr;
     if (entry(&mod->ops, &mod->api) != 0 ||
         mod->api.abi_version != UEFI_DRIVERS_ABI_VERSION ||
-        mod->api.driver_count == 0) {
+        (mod->api.driver_count == 0 && mod->api.is_fs == 0)) {
         goto fail;
     }
     mod->active = 1;
@@ -1017,4 +1065,184 @@ void udrv_net_close(struct udrv_net *net)
         teardown_module_inplace(&net->mod);
     }
     if (bs) bs->FreePool(net);
+}
+
+/* ---- Public Linux filesystem (.udrv) API ---- */
+
+struct udrv_fs *udrv_fs_open(EFI_BOOT_SERVICES *bs,
+                             const void *elf_bytes, size_t elf_len,
+                             const struct udrv_block_dev *dev,
+                             uint32_t mount_flags,
+                             udrv_log_fn log_fn, void *log_ctx)
+{
+    if (!bs || !elf_bytes || elf_len == 0 || !dev || !dev->block_io) {
+        return NULL;
+    }
+    struct udrv_fs *fs = (struct udrv_fs *)alloc_zeroed(bs, sizeof(*fs));
+    if (!fs) {
+        return NULL;
+    }
+    fs->dev = *dev;
+    if (init_module_inplace(&fs->mod, bs, elf_bytes, elf_len,
+                            log_fn, log_ctx, NULL, NULL, 0) != 0) {
+        bs->FreePool(fs);
+        return NULL;
+    }
+    if (fs->mod.api.is_fs == 0u || !fs->mod.api.fs_mount) {
+        teardown_module_inplace(&fs->mod);
+        bs->FreePool(fs);
+        return NULL;
+    }
+    fs->mod.state.block_dev = &fs->dev;
+    if (fs->mod.api.fs_mount(mount_flags | DDE_FS_MOUNT_RDONLY) != 0) {
+        teardown_module_inplace(&fs->mod);
+        bs->FreePool(fs);
+        return NULL;
+    }
+    fs->mounted = 1;
+    return fs;
+}
+
+struct udrv_fs *udrv_fs_open_auto(EFI_BOOT_SERVICES *bs,
+                                  const void *elf_bytes, size_t elf_len,
+                                  const struct udrv_block_dev *devs, size_t num_devs,
+                                  uint32_t mount_flags,
+                                  udrv_log_fn log_fn, void *log_ctx,
+                                  size_t *out_matched_idx)
+{
+    if (!bs || !elf_bytes || elf_len == 0 || !devs || num_devs == 0) {
+        return NULL;
+    }
+    struct udrv_fs *fs = (struct udrv_fs *)alloc_zeroed(bs, sizeof(*fs));
+    if (!fs) {
+        return NULL;
+    }
+    if (init_module_inplace(&fs->mod, bs, elf_bytes, elf_len,
+                            log_fn, log_ctx, NULL, NULL, 0) != 0) {
+        bs->FreePool(fs);
+        return NULL;
+    }
+    if (fs->mod.api.is_fs == 0u || !fs->mod.api.fs_mount) {
+        teardown_module_inplace(&fs->mod);
+        bs->FreePool(fs);
+        return NULL;
+    }
+    for (size_t i = 0; i < num_devs; ++i) {
+        if (!devs[i].block_io) {
+            continue;
+        }
+        fs->dev = devs[i];
+        fs->mod.state.block_dev = &fs->dev;
+        if (fs->mod.api.fs_mount(mount_flags | DDE_FS_MOUNT_RDONLY) == 0) {
+            fs->mounted = 1;
+            if (out_matched_idx) {
+                *out_matched_idx = i;
+            }
+            return fs;
+        }
+    }
+    teardown_module_inplace(&fs->mod);
+    bs->FreePool(fs);
+    return NULL;
+}
+
+const char *udrv_fs_name(const struct udrv_fs *fs)
+{
+    return (fs && fs->mod.api.fs_name) ? fs->mod.api.fs_name : "";
+}
+
+uint64_t udrv_fs_byte_size(const struct udrv_fs *fs)
+{
+    return fs ? fs->dev.byte_size : 0ULL;
+}
+
+uint32_t udrv_fs_block_size(const struct udrv_fs *fs)
+{
+    return fs ? fs->dev.block_size : 0u;
+}
+
+int32_t udrv_fs_stat(struct udrv_fs *fs, const char *path, struct dde_fs_stat *out_stat)
+{
+    if (!fs || !fs->mounted || !path || !out_stat || !fs->mod.api.fs_stat) {
+        return -22;
+    }
+    return fs->mod.api.fs_stat(path, out_stat);
+}
+
+int32_t udrv_fs_readdir(struct udrv_fs *fs, const char *path,
+                        struct dde_fs_dirent *out_entries,
+                        size_t max_entries, size_t offset)
+{
+    if (!fs || !fs->mounted || !path || !out_entries || max_entries == 0 ||
+        !fs->mod.api.fs_readdir) {
+        return -22;
+    }
+    return fs->mod.api.fs_readdir(path, out_entries, max_entries, offset);
+}
+
+int64_t udrv_fs_read(struct udrv_fs *fs, const char *path,
+                     uint64_t offset, void *buf, size_t len)
+{
+    if (!fs || !fs->mounted || !path || (!buf && len > 0) || !fs->mod.api.fs_read) {
+        return -22;
+    }
+    return fs->mod.api.fs_read(path, offset, buf, len);
+}
+
+int32_t udrv_fs_readlink(struct udrv_fs *fs, const char *path,
+                         char *out_buf, size_t buf_cap)
+{
+    if (!fs || !fs->mounted || !path || !out_buf || buf_cap == 0 ||
+        !fs->mod.api.fs_readlink) {
+        return -22;
+    }
+    return fs->mod.api.fs_readlink(path, out_buf, buf_cap);
+}
+
+int32_t udrv_fs_install_sfs(struct udrv_fs *fs, EFI_HANDLE *inout_handle)
+{
+    if (!fs || !fs->mounted || !inout_handle) {
+        return -22;
+    }
+    if (fs->sfs_instance) {
+        return -16; /* -EBUSY */
+    }
+    return udrv_sfs_install_internal(fs->mod.state.bs, fs, inout_handle, &fs->sfs_instance);
+}
+
+int32_t udrv_fs_uninstall_sfs(struct udrv_fs *fs)
+{
+    if (!fs || !fs->sfs_instance) {
+        return 0;
+    }
+    int32_t rc = udrv_sfs_uninstall_internal(fs->sfs_instance);
+    if (rc != 0) {
+        return rc;
+    }
+    fs->sfs_instance = NULL;
+    return 0;
+}
+
+int32_t udrv_fs_close(struct udrv_fs *fs)
+{
+    if (!fs) {
+        return 0;
+    }
+    int32_t rc = udrv_fs_uninstall_sfs(fs);
+    if (rc != 0) {
+        /* Keep mounted filesystem & SFS instance alive while protocol is busy. */
+        return rc;
+    }
+    if (fs->mounted) {
+        fs->mounted = 0;
+        if (fs->mod.api.fs_unmount) {
+            fs->mod.api.fs_unmount();
+        }
+    }
+    EFI_BOOT_SERVICES *bs = fs->mod.state.bs;
+    teardown_module_inplace(&fs->mod);
+    if (bs) {
+        bs->FreePool(fs);
+    }
+    return 0;
 }

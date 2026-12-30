@@ -26,9 +26,15 @@ typedef uint64_t EFI_PHYSICAL_ADDRESS;
 #define EFI_LOAD_ERROR        EFI_ERR(1)
 #define EFI_INVALID_PARAMETER EFI_ERR(2)
 #define EFI_UNSUPPORTED       EFI_ERR(3)
+#define EFI_BUFFER_TOO_SMALL  EFI_ERR(5)
 #define EFI_NOT_READY         EFI_ERR(6)
+#define EFI_DEVICE_ERROR      EFI_ERR(7)
+#define EFI_WRITE_PROTECTED   EFI_ERR(8)
 #define EFI_OUT_OF_RESOURCES  EFI_ERR(9)
+#define EFI_VOLUME_CORRUPTED  EFI_ERR(10)
+#define EFI_NO_MEDIA          EFI_ERR(12)
 #define EFI_NOT_FOUND         EFI_ERR(14)
+#define EFI_ACCESS_DENIED     EFI_ERR(15)
 
 typedef struct {
     uint32_t Data1;
@@ -79,6 +85,10 @@ typedef enum {
     EfiResetShutdown = 2
 } EFI_RESET_TYPE;
 
+typedef enum {
+    EFI_NATIVE_INTERFACE = 0
+} EFI_INTERFACE_TYPE;
+
 #define EFI_OPEN_PROTOCOL_GET_PROTOCOL 0x00000002u
 #define EFI_OPEN_PROTOCOL_EXCLUSIVE    0x00000020u
 
@@ -111,7 +121,14 @@ struct _EFI_BOOT_SERVICES {
     EFI_STATUS (EFIAPI *AllocatePool)(EFI_MEMORY_TYPE PoolType, UINTN Size, void **Buffer);
     EFI_STATUS (EFIAPI *FreePool)(void *Buffer);
     void *_rsv_evt[6];
-    void *_rsv_proto0[3];
+    EFI_STATUS (EFIAPI *InstallProtocolInterface)(EFI_HANDLE *Handle,
+                                                  const EFI_GUID *Protocol,
+                                                  EFI_INTERFACE_TYPE InterfaceType,
+                                                  void *Interface);
+    void *_rsv_reinstall;
+    EFI_STATUS (EFIAPI *UninstallProtocolInterface)(EFI_HANDLE Handle,
+                                                    const EFI_GUID *Protocol,
+                                                    void *Interface);
     EFI_STATUS (EFIAPI *HandleProtocol)(EFI_HANDLE Handle, const EFI_GUID *Protocol,
                                         void **Interface);
     void *_rsv_proto1[5];
@@ -182,7 +199,18 @@ typedef struct {
     { 0x0964e5b22u, 0x6459u, 0x11d2u, { 0x8eu, 0x39u, 0x00u, 0xa0u, 0xc9u, 0x69u, 0x72u, 0x3bu } }
 #define EFI_FILE_INFO_GUID \
     { 0x09576e92u, 0x6d3fu, 0x11d2u, { 0x8eu, 0x39u, 0x00u, 0xa0u, 0xc9u, 0x69u, 0x72u, 0x3bu } }
-#define EFI_FILE_MODE_READ 0x0000000000000001ULL
+#define EFI_FILE_SYSTEM_INFO_GUID \
+    { 0x09576e93u, 0x6d3fu, 0x11d2u, { 0x8eu, 0x39u, 0x00u, 0xa0u, 0xc9u, 0x69u, 0x72u, 0x3bu } }
+
+#define EFI_FILE_MODE_READ   0x0000000000000001ULL
+#define EFI_FILE_MODE_WRITE  0x0000000000000002ULL
+#define EFI_FILE_MODE_CREATE 0x8000000000000000ULL
+
+#define EFI_FILE_READ_ONLY   0x0000000000000001ULL
+#define EFI_FILE_DIRECTORY   0x0000000000000010ULL
+
+#define EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_REVISION 0x00010000ULL
+#define EFI_FILE_PROTOCOL_REVISION               0x00010000ULL
 
 typedef struct _EFI_FILE_PROTOCOL EFI_FILE_PROTOCOL;
 struct _EFI_FILE_PROTOCOL {
@@ -190,12 +218,16 @@ struct _EFI_FILE_PROTOCOL {
     EFI_STATUS (EFIAPI *Open)(EFI_FILE_PROTOCOL *This, EFI_FILE_PROTOCOL **NewHandle,
                               const CHAR16 *FileName, uint64_t OpenMode, uint64_t Attributes);
     EFI_STATUS (EFIAPI *Close)(EFI_FILE_PROTOCOL *This);
-    void *_rsv_del;
+    EFI_STATUS (EFIAPI *Delete)(EFI_FILE_PROTOCOL *This);
     EFI_STATUS (EFIAPI *Read)(EFI_FILE_PROTOCOL *This, UINTN *BufferSize, void *Buffer);
-    void *_rsv_pos[3];
+    EFI_STATUS (EFIAPI *Write)(EFI_FILE_PROTOCOL *This, UINTN *BufferSize, void *Buffer);
+    EFI_STATUS (EFIAPI *GetPosition)(EFI_FILE_PROTOCOL *This, uint64_t *Position);
+    EFI_STATUS (EFIAPI *SetPosition)(EFI_FILE_PROTOCOL *This, uint64_t Position);
     EFI_STATUS (EFIAPI *GetInfo)(EFI_FILE_PROTOCOL *This, const EFI_GUID *InformationType,
                                  UINTN *BufferSize, void *Buffer);
-    void *_rsv_tail[2];
+    EFI_STATUS (EFIAPI *SetInfo)(EFI_FILE_PROTOCOL *This, const EFI_GUID *InformationType,
+                                 UINTN BufferSize, void *Buffer);
+    EFI_STATUS (EFIAPI *Flush)(EFI_FILE_PROTOCOL *This);
 };
 
 typedef struct {
@@ -205,11 +237,59 @@ typedef struct {
     CHAR16   FileName[1];
 } EFI_FILE_INFO;
 
+typedef struct {
+    uint64_t Size;
+    BOOLEAN  ReadOnly;
+    uint64_t VolumeSize;
+    uint64_t FreeSpace;
+    uint32_t BlockSize;
+    CHAR16   VolumeLabel[1];
+} EFI_FILE_SYSTEM_INFO;
+
 typedef struct _EFI_SIMPLE_FILE_SYSTEM_PROTOCOL EFI_SIMPLE_FILE_SYSTEM_PROTOCOL;
 struct _EFI_SIMPLE_FILE_SYSTEM_PROTOCOL {
     uint64_t Revision;
     EFI_STATUS (EFIAPI *OpenVolume)(EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *This,
                                     EFI_FILE_PROTOCOL **Root);
+};
+
+/* EFI_BLOCK_IO_PROTOCOL & EFI_DISK_IO_PROTOCOL */
+#define EFI_BLOCK_IO_PROTOCOL_GUID \
+    { 0x964e5b21u, 0x6459u, 0x11d2u, { 0x8eu, 0x39u, 0x00u, 0xa0u, 0xc9u, 0x69u, 0x72u, 0x3bu } }
+#define EFI_DISK_IO_PROTOCOL_GUID \
+    { 0xce345171u, 0xba0bu, 0x11d2u, { 0x8eu, 0x4fu, 0x00u, 0xa0u, 0xc9u, 0x69u, 0x72u, 0x3bu } }
+
+typedef struct {
+    uint32_t MediaId;
+    BOOLEAN  RemovableMedia;
+    BOOLEAN  MediaPresent;
+    BOOLEAN  LogicalPartition;
+    BOOLEAN  ReadOnly;
+    BOOLEAN  WriteCaching;
+    uint32_t BlockSize;
+    uint32_t IoAlign;
+    uint64_t LastBlock;
+} EFI_BLOCK_IO_MEDIA;
+
+typedef struct _EFI_BLOCK_IO_PROTOCOL EFI_BLOCK_IO_PROTOCOL;
+struct _EFI_BLOCK_IO_PROTOCOL {
+    uint64_t            Revision;
+    EFI_BLOCK_IO_MEDIA *Media;
+    EFI_STATUS (EFIAPI *Reset)(EFI_BLOCK_IO_PROTOCOL *This, BOOLEAN ExtendedVerification);
+    EFI_STATUS (EFIAPI *ReadBlocks)(EFI_BLOCK_IO_PROTOCOL *This, uint32_t MediaId,
+                                    uint64_t LBA, UINTN BufferSize, void *Buffer);
+    EFI_STATUS (EFIAPI *WriteBlocks)(EFI_BLOCK_IO_PROTOCOL *This, uint32_t MediaId,
+                                     uint64_t LBA, UINTN BufferSize, void *Buffer);
+    EFI_STATUS (EFIAPI *FlushBlocks)(EFI_BLOCK_IO_PROTOCOL *This);
+};
+
+typedef struct _EFI_DISK_IO_PROTOCOL EFI_DISK_IO_PROTOCOL;
+struct _EFI_DISK_IO_PROTOCOL {
+    uint64_t Revision;
+    EFI_STATUS (EFIAPI *ReadDisk)(EFI_DISK_IO_PROTOCOL *This, uint32_t MediaId,
+                                  uint64_t Offset, UINTN BufferSize, void *Buffer);
+    EFI_STATUS (EFIAPI *WriteDisk)(EFI_DISK_IO_PROTOCOL *This, uint32_t MediaId,
+                                   uint64_t Offset, UINTN BufferSize, void *Buffer);
 };
 
 /* EFI_PCI_IO_PROTOCOL */

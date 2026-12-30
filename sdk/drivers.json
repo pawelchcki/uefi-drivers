@@ -32,6 +32,24 @@
     "include/uapi/linux/virtio_ring.h",
     "include/uapi/linux/virtio_types.h"
   ],
+  "upstream_fs_linux_headers": [
+    "include/linux/zlib.h",
+    "include/linux/zconf.h",
+    "include/linux/zutil.h",
+    "include/linux/lzo.h",
+    "include/linux/zstd.h",
+    "include/linux/zstd_errors.h",
+    "include/linux/zstd_lib.h",
+    "include/linux/xxhash.h"
+  ],
+  "upstream_fs_uapi_headers": [
+    "include/uapi/linux/btrfs.h",
+    "include/uapi/linux/btrfs_tree.h",
+    "include/uapi/linux/exfat.h",
+    "include/uapi/linux/ext4.h",
+    "include/uapi/linux/magic.h",
+    "include/uapi/linux/msdos_fs.h"
+  ],
   "core_sources": [
     "src/dde_core.c",
     "src/dde_fiber.S"
@@ -39,6 +57,9 @@
   "wifi_core_sources": [
     "src/dde_mac80211.c",
     "src/dde_wpa2.c"
+  ],
+  "fs_core_sources": [
+    "src/dde_vfs.c"
   ],
   "drivers": [
     {
@@ -1259,6 +1280,292 @@
         "drivers/net/wireless/intel/iwlwifi/mvm/link.c",
         "drivers/net/wireless/intel/iwlwifi/mvm/mld-sta.c",
         "drivers/net/wireless/intel/iwlwifi/mvm/mld-mac80211.c"
+      ]
+    },
+    {
+      "name": "exfat",
+      "category": "filesystem",
+      "is_wifi": false,
+      "is_fs": true,
+      "description": "Linux exFAT filesystem driver (read-only)",
+      "pci_ids": "fs:exfat",
+      "license": "GPL-2.0-or-later",
+      "include_dirs": [
+        "fs/exfat"
+      ],
+      "extra_cflags": [
+        "-DCONFIG_EXFAT_DEFAULT_IOCHARSET=\"utf8\""
+      ],
+      "stubs": [],
+      "linux_sources": [
+        "fs/exfat/inode.c",
+        "fs/exfat/namei.c",
+        "fs/exfat/dir.c",
+        "fs/exfat/super.c",
+        "fs/exfat/fatent.c",
+        "fs/exfat/cache.c",
+        "fs/exfat/nls.c",
+        "fs/exfat/misc.c",
+        "fs/exfat/file.c",
+        "fs/exfat/balloc.c"
+      ]
+    },
+    {
+      "name": "squashfs",
+      "category": "filesystem",
+      "is_wifi": false,
+      "is_fs": true,
+      "description": "Linux SquashFS 4.0 compressed read-only filesystem driver (zlib)",
+      "pci_ids": "fs:squashfs",
+      "license": "GPL-2.0-or-later",
+      "include_dirs": [
+        "fs/squashfs",
+        "lib/zlib_inflate"
+      ],
+      "extra_cflags": [
+        "-DCONFIG_SQUASHFS_FILE_CACHE=1",
+        "-DCONFIG_SQUASHFS_DECOMP_SINGLE=1",
+        "-DCONFIG_SQUASHFS_ZLIB=1",
+        "-DCONFIG_SQUASHFS_FRAGMENT_CACHE_SIZE=3",
+        "-Wno-incompatible-pointer-types"
+      ],
+      "stubs": [],
+      "linux_sources": [
+        "lib/zlib_inflate/inffast.c",
+        "lib/zlib_inflate/inflate.c",
+        "lib/zlib_inflate/inftrees.c",
+        "lib/zlib_inflate/infutil.c",
+        "fs/squashfs/block.c",
+        "fs/squashfs/cache.c",
+        "fs/squashfs/dir.c",
+        "fs/squashfs/export.c",
+        "fs/squashfs/file.c",
+        "fs/squashfs/file_cache.c",
+        "fs/squashfs/fragment.c",
+        "fs/squashfs/id.c",
+        "fs/squashfs/inode.c",
+        "fs/squashfs/namei.c",
+        "fs/squashfs/super.c",
+        "fs/squashfs/symlink.c",
+        "fs/squashfs/decompressor.c",
+        "fs/squashfs/decompressor_single.c",
+        "fs/squashfs/page_actor.c",
+        "fs/squashfs/zlib_wrapper.c"
+      ]
+    },
+    {
+      "name": "ntfs3",
+      "category": "filesystem",
+      "is_wifi": false,
+      "is_fs": true,
+      "description": "Linux NTFS3 filesystem driver (read-only, with LZNT/LZX/XPRESS)",
+      "pci_ids": "fs:ntfs3",
+      "license": "GPL-2.0",
+      "include_dirs": [
+        "fs/ntfs3",
+        "fs/ntfs3/lib"
+      ],
+      "extra_cflags": [
+        "-DCONFIG_NTFS3_LZX_XPRESS=1",
+        "-Wno-incompatible-pointer-types"
+      ],
+      "stubs": [],
+      "linux_sources": [
+        "fs/ntfs3/attrib.c",
+        "fs/ntfs3/attrlist.c",
+        "fs/ntfs3/bitfunc.c",
+        "fs/ntfs3/bitmap.c",
+        "fs/ntfs3/dir.c",
+        "fs/ntfs3/fsntfs.c",
+        "fs/ntfs3/frecord.c",
+        "fs/ntfs3/file.c",
+        "fs/ntfs3/fslog.c",
+        "fs/ntfs3/inode.c",
+        "fs/ntfs3/index.c",
+        "fs/ntfs3/lznt.c",
+        "fs/ntfs3/namei.c",
+        "fs/ntfs3/record.c",
+        "fs/ntfs3/run.c",
+        "fs/ntfs3/super.c",
+        "fs/ntfs3/upcase.c",
+        "fs/ntfs3/xattr.c",
+        "fs/ntfs3/lib/decompress_common.c",
+        "fs/ntfs3/lib/lzx_decompress.c",
+        "fs/ntfs3/lib/xpress_decompress.c"
+      ]
+    },
+    {
+      "name": "ext4",
+      "category": "filesystem",
+      "is_wifi": false,
+      "is_fs": true,
+      "description": "Linux ext2/ext3/ext4 filesystem driver (read-only)",
+      "pci_ids": "fs:ext4",
+      "license": "GPL-2.0",
+      "include_dirs": [
+        "fs/ext4"
+      ],
+      "extra_cflags": [
+        "-DCONFIG_EXT4_USE_FOR_EXT2=1",
+        "-DCONFIG_PRINTK=1",
+        "-Wno-incompatible-pointer-types"
+      ],
+      "stubs": [
+        "src/dde_ext4_glue.c"
+      ],
+      "linux_sources": [
+        "fs/ext4/balloc.c",
+        "fs/ext4/bitmap.c",
+        "fs/ext4/block_validity.c",
+        "fs/ext4/dir.c",
+        "fs/ext4/ext4_jbd2.c",
+        "fs/ext4/extents.c",
+        "fs/ext4/extents_status.c",
+        "fs/ext4/file.c",
+        "fs/ext4/hash.c",
+        "fs/ext4/indirect.c",
+        "fs/ext4/inline.c",
+        "fs/ext4/inode.c",
+        "fs/ext4/namei.c",
+        "fs/ext4/page-io.c",
+        "fs/ext4/readpage.c",
+        "fs/ext4/super.c",
+        "fs/ext4/symlink.c",
+        "fs/ext4/xattr.c"
+      ]
+    },
+    {
+      "name": "xfs",
+      "category": "filesystem",
+      "is_wifi": false,
+      "is_fs": true,
+      "description": "Linux XFS filesystem driver (read-only)",
+      "pci_ids": "fs:xfs",
+      "license": "GPL-2.0",
+      "include_dirs": [
+        "fs/xfs",
+        "fs/xfs/libxfs"
+      ],
+      "extra_cflags": [
+        "-DDDE_XFS_MODULE",
+        "-DCONFIG_XFS_SUPPORT_V4=1",
+        "-DCONFIG_PRINTK=1",
+        "-Wno-incompatible-pointer-types"
+      ],
+      "stubs": [
+        "src/dde_xfs_glue.c"
+      ],
+      "linux_sources": [
+        "fs/xfs/libxfs/xfs_ag.c",
+        "fs/xfs/libxfs/xfs_alloc.c",
+        "fs/xfs/libxfs/xfs_alloc_btree.c",
+        "fs/xfs/libxfs/xfs_bit.c",
+        "fs/xfs/libxfs/xfs_bmap.c",
+        "fs/xfs/libxfs/xfs_bmap_btree.c",
+        "fs/xfs/libxfs/xfs_btree.c",
+        "fs/xfs/libxfs/xfs_da_btree.c",
+        "fs/xfs/libxfs/xfs_dir2.c",
+        "fs/xfs/libxfs/xfs_dir2_block.c",
+        "fs/xfs/libxfs/xfs_dir2_data.c",
+        "fs/xfs/libxfs/xfs_dir2_leaf.c",
+        "fs/xfs/libxfs/xfs_dir2_node.c",
+        "fs/xfs/libxfs/xfs_dir2_sf.c",
+        "fs/xfs/libxfs/xfs_group.c",
+        "fs/xfs/libxfs/xfs_ialloc.c",
+        "fs/xfs/libxfs/xfs_ialloc_btree.c",
+        "fs/xfs/libxfs/xfs_iext_tree.c",
+        "fs/xfs/libxfs/xfs_inode_buf.c",
+        "fs/xfs/libxfs/xfs_inode_fork.c",
+        "fs/xfs/libxfs/xfs_inode_util.c",
+        "fs/xfs/libxfs/xfs_sb.c",
+        "fs/xfs/libxfs/xfs_symlink_remote.c",
+        "fs/xfs/libxfs/xfs_types.c",
+        "fs/xfs/xfs_bio_io.c",
+        "fs/xfs/xfs_buf.c",
+        "fs/xfs/xfs_dir2_readdir.c",
+        "fs/xfs/xfs_error.c",
+        "fs/xfs/xfs_file.c",
+        "fs/xfs/xfs_globals.c",
+        "fs/xfs/xfs_icache.c",
+        "fs/xfs/xfs_inode.c",
+        "fs/xfs/xfs_iomap.c",
+        "fs/xfs/xfs_iops.c",
+        "fs/xfs/xfs_message.c",
+        "fs/xfs/xfs_mount.c",
+        "fs/xfs/xfs_super.c",
+        "fs/xfs/xfs_symlink.c"
+      ]
+    },
+    {
+      "name": "btrfs",
+      "category": "filesystem",
+      "is_wifi": false,
+      "is_fs": true,
+      "description": "Linux Btrfs filesystem driver (read-only, with zlib/lzo/zstd)",
+      "pci_ids": "fs:btrfs",
+      "license": "GPL-2.0",
+      "include_dirs": [
+        "fs/btrfs",
+        "lib/zlib_inflate",
+        "lib/lzo",
+        "lib/zstd",
+        "lib/zstd/common",
+        "lib/zstd/decompress"
+      ],
+      "extra_cflags": [
+        "-DCONFIG_PRINTK=1",
+        "-DDDE_BTRFS_MODULE=1",
+        "-Wno-incompatible-pointer-types"
+      ],
+      "stubs": [
+        "src/dde_btrfs_glue.c"
+      ],
+      "linux_sources": [
+        "lib/xxhash.c",
+        "lib/zlib_inflate/inffast.c",
+        "lib/zlib_inflate/inflate.c",
+        "lib/zlib_inflate/inftrees.c",
+        "lib/zlib_inflate/infutil.c",
+        "lib/lzo/lzo1x_decompress_safe.c",
+        "lib/zstd/zstd_common_module.c",
+        "lib/zstd/zstd_decompress_module.c",
+        "lib/zstd/common/debug.c",
+        "lib/zstd/common/entropy_common.c",
+        "lib/zstd/common/error_private.c",
+        "lib/zstd/common/fse_decompress.c",
+        "lib/zstd/common/zstd_common.c",
+        "lib/zstd/decompress/huf_decompress.c",
+        "lib/zstd/decompress/zstd_ddict.c",
+        "lib/zstd/decompress/zstd_decompress.c",
+        "lib/zstd/decompress/zstd_decompress_block.c",
+        "fs/btrfs/accessors.c",
+        "fs/btrfs/bio.c",
+        "fs/btrfs/compression.c",
+        "fs/btrfs/ctree.c",
+        "fs/btrfs/dir-item.c",
+        "fs/btrfs/disk-io.c",
+        "fs/btrfs/extent_io.c",
+        "fs/btrfs/extent-io-tree.c",
+        "fs/btrfs/extent_map.c",
+        "fs/btrfs/file.c",
+        "fs/btrfs/file-item.c",
+        "fs/btrfs/fs.c",
+        "fs/btrfs/inode.c",
+        "fs/btrfs/inode-item.c",
+        "fs/btrfs/locking.c",
+        "fs/btrfs/lzo.c",
+        "fs/btrfs/messages.c",
+        "fs/btrfs/props.c",
+        "fs/btrfs/raid-stripe-tree.c",
+        "fs/btrfs/root-tree.c",
+        "fs/btrfs/subpage.c",
+        "fs/btrfs/super.c",
+        "fs/btrfs/tree-checker.c",
+        "fs/btrfs/ulist.c",
+        "fs/btrfs/volumes.c",
+        "fs/btrfs/xattr.c",
+        "fs/btrfs/zlib.c",
+        "fs/btrfs/zstd.c"
       ]
     }
   ]

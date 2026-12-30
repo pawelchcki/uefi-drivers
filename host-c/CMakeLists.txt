@@ -47,6 +47,8 @@ add_library(uefi_drivers_host STATIC
     src/mem.c
     src/elf.c
     src/pci.c
+    src/block.c
+    src/fs_sfs.c
     src/host.c
 )
 
@@ -130,6 +132,11 @@ endfunction()
 if(UEFI_DRIVERS_BUILD_C_EXAMPLES)
     add_uefi_efi_app(c_driver_load_demo c-driver-load-demo.efi
         SOURCES examples/driver_load_demo.c
+    )
+    add_uefi_efi_app(c_fs_demo c-fs-demo.efi
+        SOURCES
+            examples/fs_demo.c
+            examples/sha256.c
     )
 endif()
 

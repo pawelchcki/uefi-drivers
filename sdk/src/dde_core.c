@@ -89,6 +89,43 @@ __attribute__((weak)) int32_t dde_mac80211_disconnect(void) { return -EOPNOTSUPP
 __attribute__((weak)) int32_t dde_mac80211_status(struct dde_wifi_status *o) { (void)o; return -EOPNOTSUPP; }
 __attribute__((weak)) int     dde_post_probe_attach_sim80211(const u8 mac[6]) { (void)mac; return 0; }
 
+/* Optional VFS weak defaults (overridden strongly when linked into filesystem .udrv). */
+__attribute__((weak)) bool        dde_is_fs_module(void) { return false; }
+__attribute__((weak)) const char *dde_vfs_fs_name(void) { return ""; }
+__attribute__((weak)) int32_t     dde_vfs_mount(uint32_t flags) { (void)flags; return -EOPNOTSUPP; }
+__attribute__((weak)) void        dde_vfs_unmount(void) {}
+__attribute__((weak)) int32_t     dde_vfs_stat(const char *p, struct dde_fs_stat *s) { (void)p; (void)s; return -EOPNOTSUPP; }
+__attribute__((weak)) int32_t     dde_vfs_readdir(const char *p, struct dde_fs_dirent *e, size_t m, size_t o) {
+    (void)p; (void)e; (void)m; (void)o; return -EOPNOTSUPP;
+}
+__attribute__((weak)) int64_t     dde_vfs_read(const char *p, uint64_t o, void *b, size_t l) {
+    (void)p; (void)o; (void)b; (void)l; return -EOPNOTSUPP;
+}
+__attribute__((weak)) int32_t     dde_vfs_readlink(const char *p, char *b, size_t c) {
+    (void)p; (void)b; (void)c; return -EOPNOTSUPP;
+}
+
+int32_t dde_host_block_info(uint64_t *out_byte_size, uint32_t *out_block_size) {
+    if (!g_ops || !(g_ops->flags & DDE_HOST_FLAG_BLOCK_IO) || !g_ops->block_info) {
+        return -ENODEV;
+    }
+    return g_ops->block_info(g_ops->ctx, out_byte_size, out_block_size);
+}
+
+int32_t dde_host_block_read(uint64_t byte_offset, void *buf, size_t len) {
+    if (!g_ops || !(g_ops->flags & DDE_HOST_FLAG_BLOCK_IO) || !g_ops->block_read) {
+        return -ENODEV;
+    }
+    return g_ops->block_read(g_ops->ctx, byte_offset, buf, len);
+}
+
+int32_t dde_host_block_write(uint64_t byte_offset, const void *buf, size_t len) {
+    if (!g_ops || !(g_ops->flags & DDE_HOST_FLAG_BLOCK_IO) || !g_ops->block_write) {
+        return -EROFS;
+    }
+    return g_ops->block_write(g_ops->ctx, byte_offset, buf, len);
+}
+
 void dde_core_set_rx_interceptor(bool (*fn)(const uint8_t *frame, size_t len)) {
     g_rx_interceptor = fn;
 }
@@ -288,7 +325,18 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
         case 'p': {
             const void *ptr = va_arg(ap, const void *);
             if (*fmt == 'M' && ptr) { fmt++; fmt_mac(buf, size, &pos, (const u8 *)ptr); }
-            else { fmt_str(buf, size, &pos, "0x"); fmt_uint(buf, size, &pos, (u64)(uintptr_t)ptr, 16, false, 0, '0'); }
+            else if (*fmt == 'V' && ptr) {
+                fmt++;
+                const struct va_format *vaf = (const struct va_format *)ptr;
+                if (vaf->fmt && vaf->va) {
+                    char tmp[256];
+                    va_list cp;
+                    va_copy(cp, *vaf->va);
+                    vsnprintf(tmp, sizeof(tmp), vaf->fmt, cp);
+                    va_end(cp);
+                    fmt_str(buf, size, &pos, tmp);
+                }
+            } else { fmt_str(buf, size, &pos, "0x"); fmt_uint(buf, size, &pos, (u64)(uintptr_t)ptr, 16, false, 0, '0'); }
             break;
         }
         default:
@@ -341,6 +389,7 @@ int printk(const char *fmt, ...) {
  * Allocators (kmalloc / vmalloc / pages / DMA)
  * -------------------------------------------------------------------------- */
 struct dde_alloc_hdr {
+    void  *raw;
     size_t size;
     size_t magic;
 };
@@ -349,12 +398,19 @@ struct dde_alloc_hdr {
 void *kmalloc(size_t size, gfp_t flags) {
     if (!g_ops || !g_ops->alloc_pool) return NULL;
     if (size == 0) size = 16;
-    size_t total = size + sizeof(struct dde_alloc_hdr);
-    struct dde_alloc_hdr *hdr = (struct dde_alloc_hdr *)g_ops->alloc_pool(g_ops->ctx, total, 64);
-    if (!hdr) return NULL;
+    size_t align = 64;
+    if (size > 64 && size <= PAGE_SIZE && (size & (size - 1)) == 0) {
+        align = size;
+    }
+    size_t total = size + align + sizeof(struct dde_alloc_hdr);
+    void *raw = g_ops->alloc_pool(g_ops->ctx, total, align);
+    if (!raw) return NULL;
+    uintptr_t p_addr = ((uintptr_t)raw + sizeof(struct dde_alloc_hdr) + align - 1u) & ~(align - 1u);
+    void *p = (void *)p_addr;
+    struct dde_alloc_hdr *hdr = ((struct dde_alloc_hdr *)p) - 1;
+    hdr->raw = raw;
     hdr->size = size;
     hdr->magic = DDE_ALLOC_MAGIC;
-    void *p = (void *)(hdr + 1);
     if (flags & __GFP_ZERO) memset(p, 0, size);
     return p;
 }
@@ -379,8 +435,9 @@ void kfree(const void *ptr) {
     if (!ptr || !g_ops || !g_ops->free_pool) return;
     struct dde_alloc_hdr *hdr = ((struct dde_alloc_hdr *)ptr) - 1;
     if (hdr->magic == DDE_ALLOC_MAGIC) {
+        void *raw = hdr->raw;
         hdr->magic = 0;
-        g_ops->free_pool(g_ops->ctx, hdr);
+        g_ops->free_pool(g_ops->ctx, raw);
     }
 }
 
@@ -1799,6 +1856,7 @@ static int32_t dde_link_up_impl(void) {
 }
 
 static void dde_shutdown_impl(void) {
+    if (dde_is_fs_module()) dde_vfs_unmount();
     unwind_active_device();
     for (const dde_exitcall_t *fn = __stop_dde_exitcalls; fn > __start_dde_exitcalls; ) {
         --fn;
@@ -1809,6 +1867,8 @@ static void dde_shutdown_impl(void) {
 __attribute__((visibility("default")))
 int32_t dde_module_entry(const struct dde_host_ops *ops, struct dde_driver_api *api) {
     if (!ops || !api || ops->abi_version != UEFI_DRIVERS_ABI_VERSION) return -EINVAL;
+    bool has_block_io = (ops->flags & DDE_HOST_FLAG_BLOCK_IO) != 0u;
+    if (dde_is_fs_module() && !has_block_io) return -ENOSYS;
     g_ops = ops;
     g_num_pci_drivers = g_num_timers = g_num_works = g_num_napis = 0;
     g_num_tasklets = g_num_kthreads = g_num_tracked_pages = 0;
@@ -1826,20 +1886,34 @@ int32_t dde_module_entry(const struct dde_host_ops *ops, struct dde_driver_api *
     }
     if (!ran_any) return -ENOENT;
 
-    *api = (struct dde_driver_api){
-        .abi_version = UEFI_DRIVERS_ABI_VERSION,
-        .driver_count = (uint32_t)g_num_pci_drivers,
-        .probe_pci = dde_probe_pci_impl,
-        .poll = dde_poll_impl,
-        .tx_packet = dde_tx_packet_impl,
-        .get_mac = dde_get_mac_impl,
-        .link_up = dde_link_up_impl,
-        .shutdown = dde_shutdown_impl,
-        .is_wifi = dde_is_wifi_module() ? 1u : 0u,
-        .wifi_scan = dde_mac80211_scan,
-        .wifi_connect = dde_mac80211_connect,
-        .wifi_disconnect = dde_mac80211_disconnect,
-        .wifi_status = dde_mac80211_status,
-    };
+    /* Populate base v1 network/Wi-Fi API fields individually so pre-FS hosts
+     * (without DDE_HOST_FLAG_BLOCK_IO) never receive writes past their buffer.
+     */
+    api->abi_version = UEFI_DRIVERS_ABI_VERSION;
+    api->driver_count = (uint32_t)g_num_pci_drivers;
+    api->probe_pci = dde_probe_pci_impl;
+    api->poll = dde_poll_impl;
+    api->tx_packet = dde_tx_packet_impl;
+    api->get_mac = dde_get_mac_impl;
+    api->link_up = dde_link_up_impl;
+    api->shutdown = dde_shutdown_impl;
+    api->is_wifi = dde_is_wifi_module() ? 1u : 0u;
+    api->reserved_wifi = 0u;
+    api->wifi_scan = dde_mac80211_scan;
+    api->wifi_connect = dde_mac80211_connect;
+    api->wifi_disconnect = dde_mac80211_disconnect;
+    api->wifi_status = dde_mac80211_status;
+
+    if (has_block_io) {
+        api->is_fs = dde_is_fs_module() ? 1u : 0u;
+        api->fs_flags = DDE_FS_MOUNT_RDONLY;
+        api->fs_name = dde_is_fs_module() ? dde_vfs_fs_name() : NULL;
+        api->fs_mount = dde_vfs_mount;
+        api->fs_unmount = dde_vfs_unmount;
+        api->fs_stat = dde_vfs_stat;
+        api->fs_readdir = dde_vfs_readdir;
+        api->fs_read = dde_vfs_read;
+        api->fs_readlink = dde_vfs_readlink;
+    }
     return 0;
 }

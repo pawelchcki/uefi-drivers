@@ -716,7 +716,7 @@ static inline void atomic64_dec(atomic64_t *v) { v->counter--; }
 static inline s64 atomic64_inc_return(atomic64_t *v) { return ++v->counter; }
 static inline s64 atomic64_add_return(s64 i, atomic64_t *v) { return (v->counter += i); }
 
-typedef struct { int locked; } spinlock_t;
+typedef struct spinlock { int locked; } spinlock_t;
 typedef spinlock_t raw_spinlock_t;
 #define raw_spin_lock_init(l)  spin_lock_init(l)
 #define raw_spin_lock_irqsave(l, f) spin_lock_irqsave(l, f)
@@ -1181,6 +1181,9 @@ static inline void print_hex_dump(const char *level, const char *prefix_str, int
  * Memory allocation (kmalloc / vmalloc / pages)
  * -------------------------------------------------------------------------- */
 #define GFP_KERNEL      0x01u
+#define GFP_NOFS        GFP_KERNEL
+#define GFP_NOIO        GFP_KERNEL
+#define GFP_NOWAIT      GFP_ATOMIC
 #define GFP_ATOMIC      0x02u
 #define GFP_DMA         0x04u
 #define GFP_DMA32       0x08u
@@ -1227,22 +1230,41 @@ static inline void *kvmemdup(const void *src, size_t len, gfp_t gfp) {
 }
 
 /* Minimal kmem_cache backed by kmalloc/kfree */
-#define SLAB_HWCACHE_ALIGN 0x00002000UL
-struct kmem_cache { size_t obj_size; };
+#define SLAB_HWCACHE_ALIGN   0x00002000UL
+#define SLAB_RECLAIM_ACCOUNT 0x00020000UL
+#define SLAB_ACCOUNT         0x00400000UL
+#define SLAB_MEM_SPREAD      0x00000000UL
+struct kmem_cache {
+    size_t obj_size;
+    void (*ctor)(void *);
+};
 static inline struct kmem_cache *kmem_cache_create(const char *name, unsigned int size,
                                                    unsigned int align, unsigned int flags,
                                                    void (*ctor)(void *)) {
-    (void)name; (void)align; (void)flags; (void)ctor;
+    (void)name; (void)align; (void)flags;
     struct kmem_cache *s = (struct kmem_cache *)kzalloc(sizeof(*s), GFP_KERNEL);
-    if (s) s->obj_size = size;
+    if (s) {
+        s->obj_size = size;
+        s->ctor = ctor;
+    }
     return s;
+}
+static inline struct kmem_cache *kmem_cache_create_usercopy(const char *name, unsigned int size,
+                                                            unsigned int align, unsigned int flags,
+                                                            unsigned int useroffset, unsigned int usersize,
+                                                            void (*ctor)(void *)) {
+    (void)useroffset; (void)usersize;
+    return kmem_cache_create(name, size, align, flags, ctor);
 }
 static inline void kmem_cache_destroy(struct kmem_cache *s) { kfree(s); }
 static inline void *kmem_cache_alloc(struct kmem_cache *s, gfp_t gfp) {
-    return s ? kmalloc(s->obj_size, gfp) : NULL;
+    if (!s) return NULL;
+    void *p = kzalloc(s->obj_size, gfp);
+    if (p && s->ctor) s->ctor(p);
+    return p;
 }
 static inline void *kmem_cache_zalloc(struct kmem_cache *s, gfp_t gfp) {
-    return s ? kzalloc(s->obj_size, gfp) : NULL;
+    return kmem_cache_alloc(s, gfp | __GFP_ZERO);
 }
 static inline void kmem_cache_free(struct kmem_cache *s, void *x) { (void)s; kfree(x); }
 
@@ -1259,14 +1281,19 @@ static inline unsigned int get_order(unsigned long size) {
     return order;
 }
 
-/* Identity-mapped struct page representation */
+/* Identity-mapped struct page representation (also backs struct folio for VFS) */
 struct page_pool;
+struct address_space;
 struct page {
     void *virt_addr;
     unsigned int order;
+    unsigned long flags;
     unsigned long private;
+    struct address_space *mapping;
+    unsigned long index;
     atomic_t _refcount;
     struct page_pool *pp;
+    struct list_head lru;
 };
 struct page_frag {
     struct page *page;
@@ -1880,7 +1907,7 @@ static inline bool queue_delayed_work(struct workqueue_struct *wq, struct delaye
     (void)wq; return schedule_delayed_work(dwork, delay);
 }
 static inline void flush_workqueue(struct workqueue_struct *wq) { (void)wq; flush_scheduled_work(); }
-static inline void flush_work(struct work_struct *work) { (void)work; flush_scheduled_work(); }
+static inline bool flush_work(struct work_struct *work) { (void)work; flush_scheduled_work(); return false; }
 static inline void flush_delayed_work(struct delayed_work *dwork) { (void)dwork; flush_scheduled_work(); }
 static inline bool mod_delayed_work(struct workqueue_struct *wq, struct delayed_work *dwork, unsigned long delay) {
     (void)wq; cancel_delayed_work(dwork); return schedule_delayed_work(dwork, delay);
@@ -1891,7 +1918,8 @@ static inline bool mod_delayed_work(struct workqueue_struct *wq, struct delayed_
  * -------------------------------------------------------------------------- */
 struct device_node;
 struct bus_type { const char *name; };
-struct kobject { int dummy; };
+struct kset;
+struct kobject { int dummy; struct kset *kset; };
 #define KOBJ_CHANGE 2
 static inline int kobject_uevent_env(struct kobject *kobj, int action, char *envp[]) {
     (void)kobj; (void)action; (void)envp; return 0;
@@ -3195,11 +3223,11 @@ typedef void (*dde_exitcall_t)(void);
 
 #define module_init(fn) \
     static const dde_initcall_t __dde_init_##fn \
-        __attribute__((used, section("dde_initcalls"), aligned(8))) = (fn)
+        __attribute__((used, section("dde_initcalls"), aligned(8))) = (fn);
 
 #define module_exit(fn) \
     static const dde_exitcall_t __dde_exit_##fn \
-        __attribute__((used, section("dde_exitcalls"), aligned(8))) = (fn)
+        __attribute__((used, section("dde_exitcalls"), aligned(8))) = (fn);
 
 #define subsys_initcall(fn) module_init(fn)
 #define core_initcall(fn)   module_init(fn)
@@ -3211,6 +3239,7 @@ typedef void (*dde_exitcall_t)(void);
 #define MODULE_AUTHOR(x)
 #define MODULE_DESCRIPTION(x)
 #define MODULE_LICENSE(x)
+#define MODULE_INFO(tag, info)
 #define MODULE_VERSION(x)
 #define MODULE_DEVICE_TABLE(type, name)
 #define MODULE_PARM_DESC(parm, desc)
@@ -4975,7 +5004,7 @@ static inline void tasklet_enable(struct tasklet_struct *t)  { if (t) t->enabled
     container_of(callback_tasklet, typeof(*(var)), tasklet_fieldname)
 
 /* Cooperative wait queues & completions (pump IRQ/tasklet/NAPI while waiting!) */
-typedef struct { int dummy; } wait_queue_head_t;
+typedef struct wait_queue_head { int dummy; spinlock_t lock; } wait_queue_head_t;
 #define init_waitqueue_head(wq) do { (wq)->dummy = 0; } while (0)
 #define wake_up(wq)             do { (void)(wq); } while (0)
 #define wake_up_all(wq)         do { (void)(wq); } while (0)

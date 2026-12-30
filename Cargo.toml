@@ -5,6 +5,7 @@ members = [
     "examples/e1000-demo",
     "examples/wifi-wpa2-demo",
     "examples/mt7921e-load-demo",
+    "examples/fs-demo",
 ]
 
 [workspace.package]

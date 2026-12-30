@@ -1,0 +1,11 @@
+[package]
+name = "fs-demo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+uefi-drivers = { path = "../../crates/uefi-drivers", default-features = false }
+uefi = { version = "0.42", default-features = false, features = ["alloc", "global_allocator", "panic_handler"] }
+sha2 = { version = "0.11", default-features = false }
