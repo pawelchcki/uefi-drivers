@@ -703,6 +703,7 @@ unsigned long dde_jiffies(void) {
 
 void udelay(unsigned long usecs) {
     if (g_ops && g_ops->stall_us && usecs > 0) g_ops->stall_us(g_ops->ctx, usecs);
+    (void)dde_jiffies();
 }
 
 void mdelay(unsigned long msecs) {
@@ -799,10 +800,12 @@ bool cancel_delayed_work_sync(struct delayed_work *dwork) { return cancel_delaye
 void flush_scheduled_work(void) {
     int limit = 16;
     while (g_num_works > 0 && limit-- > 0) {
+        struct work_struct *batch[MAX_WORKS];
         int n = g_num_works;
+        memcpy(batch, g_works, (size_t)n * sizeof(batch[0]));
         g_num_works = 0;
         for (int i = 0; i < n; i++) {
-            struct work_struct *w = g_works[i];
+            struct work_struct *w = batch[i];
             if (w && w->pending && w->func) {
                 w->pending = false;
                 w->func(w);
@@ -1702,6 +1705,21 @@ static int32_t dde_probe_pci_impl(const struct dde_pci_desc *desc) {
         g_active_drv = drv;
         g_probed = true;
 
+        /* Drivers such as mt7921e defer firmware download and hw registration
+         * to async workqueue items queued during probe(). Drain scheduled work
+         * before checking for registered netdev / mac80211 hardware.
+         */
+        for (int p = 0; p < 500 && !g_active_netdev && !dde_mac80211_has_hw(); p++) {
+            dde_poll_impl();
+            if (g_active_netdev || dde_mac80211_has_hw()) break;
+            bool pending = (g_num_works > 0);
+            for (int t = 0; !pending && t < g_num_timers; t++) {
+                if (g_timers[t] && g_timers[t]->active) pending = true;
+            }
+            if (!pending) break;
+            udelay(1000);
+        }
+
         rc = bring_up_netdev();
         if (rc != 0) return rc;
         if (dde_mac80211_has_hw()) {
@@ -1709,7 +1727,11 @@ static int32_t dde_probe_pci_impl(const struct dde_pci_desc *desc) {
             if (rc != 0) printk("dde: mac80211_open failed rc=%d\n", rc);
             return rc;
         }
-        return g_active_netdev ? 0 : -ENODEV;
+        if (!g_active_netdev) {
+            printk("dde: probe finished without netdev or mac80211 hw\n");
+            return -ENODEV;
+        }
+        return 0;
     }
     return -ENODEV;
 }
