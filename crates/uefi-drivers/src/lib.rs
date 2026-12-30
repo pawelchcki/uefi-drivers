@@ -30,6 +30,12 @@ pub const UEFI_DRIVERS_ABI_VERSION: u32 = 1;
 pub const DDE_WIFI_SEC_OPEN: u8 = 0;
 pub const DDE_WIFI_SEC_WPA2: u8 = 1;
 
+pub const DDE_FS_TYPE_UNKNOWN: u32 = 0;
+pub const DDE_FS_TYPE_REG: u32 = 1;
+pub const DDE_FS_TYPE_DIR: u32 = 2;
+pub const DDE_FS_TYPE_LNK: u32 = 3;
+pub const DDE_FS_MOUNT_RDONLY: u32 = 1 << 0;
+
 pub const IORESOURCE_IO: u32 = 0x0000_0100;
 pub const IORESOURCE_MEM: u32 = 0x0000_0200;
 pub const IORESOURCE_MEM_64: u32 = 0x0010_0000;
@@ -126,6 +132,102 @@ pub struct PciDeviceInfo {
     raw: RawUdrvPciDev,
 }
 
+/// Metadata returned by [`DdeFs::stat`].
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct DdeFsStat {
+    pub ino: u64,
+    pub size: u64,
+    pub mtime_sec: u64,
+    pub mode: u32,
+    pub file_type: u32,
+}
+
+/// Directory entry returned by [`DdeFs::readdir`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct DdeFsDirent {
+    pub ino: u64,
+    pub size: u64,
+    pub file_type: u32,
+    pub name_len: u16,
+    pub reserved: u16,
+    pub name: [u8; 256],
+}
+
+impl Default for DdeFsDirent {
+    fn default() -> Self {
+        Self {
+            ino: 0,
+            size: 0,
+            file_type: 0,
+            name_len: 0,
+            reserved: 0,
+            name: [0; 256],
+        }
+    }
+}
+
+impl DdeFsDirent {
+    pub fn name_str(&self) -> &str {
+        let len = (self.name_len as usize).min(self.name.len());
+        str::from_utf8(&self.name[..len]).unwrap_or("")
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct RawUdrvBlockDev {
+    handle: *mut c_void,
+    block_io: *mut c_void,
+    disk_io: *mut c_void,
+    media_id: u32,
+    block_size: u32,
+    io_align: u32,
+    is_partition: u8,
+    read_only: u8,
+    removable: u8,
+    reserved: u8,
+    last_block: u64,
+    byte_size: u64,
+}
+
+impl Default for RawUdrvBlockDev {
+    fn default() -> Self {
+        Self {
+            handle: ptr::null_mut(),
+            block_io: ptr::null_mut(),
+            disk_io: ptr::null_mut(),
+            media_id: 0,
+            block_size: 0,
+            io_align: 0,
+            is_partition: 0,
+            read_only: 0,
+            removable: 0,
+            reserved: 0,
+            last_block: 0,
+            byte_size: 0,
+        }
+    }
+}
+
+/// Block device or partition discovered via UEFI `EFI_BLOCK_IO_PROTOCOL`.
+#[derive(Clone, Debug)]
+pub struct BlockDeviceInfo {
+    pub handle: Handle,
+    pub media_id: u32,
+    pub block_size: u32,
+    pub is_partition: bool,
+    pub read_only: bool,
+    pub byte_size: u64,
+    raw: RawUdrvBlockDev,
+}
+
+#[repr(C)]
+struct UdrvFs {
+    _private: [u8; 0],
+}
+
 #[repr(C)]
 struct UdrvModule {
     _private: [u8; 0],
@@ -201,6 +303,60 @@ unsafe extern "C" {
     fn udrv_net_wifi_disconnect(net: *mut UdrvNet) -> i32;
     fn udrv_net_wifi_status(net: *mut UdrvNet, out_status: *mut DdeWifiStatus) -> i32;
     fn udrv_net_close(net: *mut UdrvNet);
+
+    fn udrv_block_find(
+        bs: *mut c_void,
+        image_handle: *mut c_void,
+        out_devs: *mut RawUdrvBlockDev,
+        max_devs: usize,
+    ) -> usize;
+    fn udrv_fs_open(
+        bs: *mut c_void,
+        elf_bytes: *const c_void,
+        elf_len: usize,
+        dev: *const RawUdrvBlockDev,
+        mount_flags: u32,
+        log_fn: Option<RawLogFn>,
+        log_ctx: *mut c_void,
+    ) -> *mut UdrvFs;
+    fn udrv_fs_open_auto(
+        bs: *mut c_void,
+        elf_bytes: *const c_void,
+        elf_len: usize,
+        devs: *const RawUdrvBlockDev,
+        num_devs: usize,
+        mount_flags: u32,
+        log_fn: Option<RawLogFn>,
+        log_ctx: *mut c_void,
+        out_matched_idx: *mut usize,
+    ) -> *mut UdrvFs;
+    fn udrv_fs_name(fs: *const UdrvFs) -> *const c_char;
+    fn udrv_fs_byte_size(fs: *const UdrvFs) -> u64;
+    fn udrv_fs_block_size(fs: *const UdrvFs) -> u32;
+    fn udrv_fs_stat(fs: *mut UdrvFs, path: *const c_char, out_stat: *mut DdeFsStat) -> i32;
+    fn udrv_fs_readdir(
+        fs: *mut UdrvFs,
+        path: *const c_char,
+        out_entries: *mut DdeFsDirent,
+        max_entries: usize,
+        offset: usize,
+    ) -> i32;
+    fn udrv_fs_read(
+        fs: *mut UdrvFs,
+        path: *const c_char,
+        offset: u64,
+        buf: *mut c_void,
+        len: usize,
+    ) -> i64;
+    fn udrv_fs_readlink(
+        fs: *mut UdrvFs,
+        path: *const c_char,
+        out_buf: *mut c_char,
+        buf_cap: usize,
+    ) -> i32;
+    fn udrv_fs_install_sfs(fs: *mut UdrvFs, inout_handle: *mut *mut c_void) -> i32;
+    fn udrv_fs_uninstall_sfs(fs: *mut UdrvFs);
+    fn udrv_fs_close(fs: *mut UdrvFs);
 }
 
 fn boot_services_ptr() -> *mut c_void {
@@ -529,6 +685,224 @@ impl DdeNetDevice {
 impl Drop for DdeNetDevice {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// Enumerate present UEFI `EFI_BLOCK_IO_PROTOCOL` disks and partitions.
+pub fn discover_block_devices() -> Vec<BlockDeviceInfo> {
+    let mut raw = [RawUdrvBlockDev::default(); 64];
+    let n = unsafe { udrv_block_find(boot_services_ptr(), image_handle_ptr(), raw.as_mut_ptr(), raw.len()) };
+    let mut out = Vec::with_capacity(n);
+    for item in &raw[..n] {
+        let Some(handle) = (unsafe { Handle::from_ptr(item.handle) }) else {
+            continue;
+        };
+        out.push(BlockDeviceInfo {
+            handle,
+            media_id: item.media_id,
+            block_size: item.block_size,
+            is_partition: item.is_partition != 0,
+            read_only: item.read_only != 0,
+            byte_size: item.byte_size,
+            raw: *item,
+        });
+    }
+    out
+}
+
+/// Mounted read-only Linux filesystem `.udrv` instance.
+pub struct DdeFs {
+    raw: *mut UdrvFs,
+    _cb: Option<Box<CallbackBox>>,
+}
+
+impl DdeFs {
+    pub fn open(
+        elf_bytes: &[u8],
+        dev: &BlockDeviceInfo,
+        logger: Option<LogFn>,
+    ) -> Result<Self, &'static str> {
+        let cb = Box::new(CallbackBox {
+            logger,
+            fw_loader: None,
+        });
+        let cb_ptr = (&*cb as *const CallbackBox).cast_mut().cast::<c_void>();
+        let raw = unsafe {
+            udrv_fs_open(
+                boot_services_ptr(),
+                elf_bytes.as_ptr().cast::<c_void>(),
+                elf_bytes.len(),
+                &dev.raw,
+                DDE_FS_MOUNT_RDONLY,
+                logger.map(|_| log_trampoline as RawLogFn),
+                cb_ptr,
+            )
+        };
+        if raw.is_null() {
+            return Err("failed to mount Linux filesystem driver on block device");
+        }
+        Ok(Self { raw, _cb: Some(cb) })
+    }
+
+    pub fn open_auto(
+        elf_bytes: &[u8],
+        devs: &[BlockDeviceInfo],
+        logger: Option<LogFn>,
+    ) -> Result<(Self, usize), &'static str> {
+        let raw_devs: Vec<RawUdrvBlockDev> = devs.iter().map(|d| d.raw).collect();
+        let cb = Box::new(CallbackBox {
+            logger,
+            fw_loader: None,
+        });
+        let cb_ptr = (&*cb as *const CallbackBox).cast_mut().cast::<c_void>();
+        let mut matched: usize = 0;
+        let raw = unsafe {
+            udrv_fs_open_auto(
+                boot_services_ptr(),
+                elf_bytes.as_ptr().cast::<c_void>(),
+                elf_bytes.len(),
+                raw_devs.as_ptr(),
+                raw_devs.len(),
+                DDE_FS_MOUNT_RDONLY,
+                logger.map(|_| log_trampoline as RawLogFn),
+                cb_ptr,
+                &mut matched,
+            )
+        };
+        if raw.is_null() {
+            return Err("no matching block device mounted by Linux filesystem driver");
+        }
+        Ok((Self { raw, _cb: Some(cb) }, matched))
+    }
+
+    pub fn fs_name(&self) -> &str {
+        let ptr = unsafe { udrv_fs_name(self.raw) };
+        if ptr.is_null() {
+            return "";
+        }
+        unsafe { CStr::from_ptr(ptr) }.to_str().unwrap_or("")
+    }
+
+    pub fn byte_size(&self) -> u64 {
+        unsafe { udrv_fs_byte_size(self.raw) }
+    }
+
+    pub fn block_size(&self) -> u32 {
+        unsafe { udrv_fs_block_size(self.raw) }
+    }
+
+    fn path_cstr(path: &str) -> Result<Vec<u8>, i32> {
+        if path.as_bytes().contains(&0) {
+            return Err(-22);
+        }
+        let mut v = Vec::with_capacity(path.len() + 1);
+        v.extend_from_slice(path.as_bytes());
+        v.push(0);
+        Ok(v)
+    }
+
+    pub fn stat(&mut self, path: &str) -> Result<DdeFsStat, i32> {
+        let cpath = Self::path_cstr(path)?;
+        let mut st = DdeFsStat::default();
+        let rc = unsafe { udrv_fs_stat(self.raw, cpath.as_ptr().cast::<c_char>(), &mut st) };
+        if rc == 0 { Ok(st) } else { Err(rc) }
+    }
+
+    pub fn readdir(&mut self, path: &str, max_entries: usize, offset: usize) -> Result<Vec<DdeFsDirent>, i32> {
+        let cpath = Self::path_cstr(path)?;
+        let mut entries = alloc::vec![DdeFsDirent::default(); max_entries.max(1)];
+        let n = unsafe {
+            udrv_fs_readdir(
+                self.raw,
+                cpath.as_ptr().cast::<c_char>(),
+                entries.as_mut_ptr(),
+                entries.len(),
+                offset,
+            )
+        };
+        if n < 0 {
+            return Err(n);
+        }
+        entries.truncate(n as usize);
+        Ok(entries)
+    }
+
+    pub fn read(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, i32> {
+        let cpath = Self::path_cstr(path)?;
+        let n = unsafe {
+            udrv_fs_read(
+                self.raw,
+                cpath.as_ptr().cast::<c_char>(),
+                offset,
+                buf.as_mut_ptr().cast::<c_void>(),
+                buf.len(),
+            )
+        };
+        if n < 0 { Err(n as i32) } else { Ok(n as usize) }
+    }
+
+    pub fn read_to_vec(&mut self, path: &str) -> Result<Vec<u8>, i32> {
+        let st = self.stat(path)?;
+        let total = usize::try_from(st.size).map_err(|_| -27)?;
+        let mut out = alloc::vec![0u8; total];
+        let mut pos = 0usize;
+        while pos < total {
+            let got = self.read(path, pos as u64, &mut out[pos..])?;
+            if got == 0 {
+                break;
+            }
+            pos += got;
+        }
+        out.truncate(pos);
+        Ok(out)
+    }
+
+    pub fn readlink(&mut self, path: &str) -> Result<alloc::string::String, i32> {
+        let cpath = Self::path_cstr(path)?;
+        let mut buf = [0u8; 512];
+        let n = unsafe {
+            udrv_fs_readlink(
+                self.raw,
+                cpath.as_ptr().cast::<c_char>(),
+                buf.as_mut_ptr().cast::<c_char>(),
+                buf.len(),
+            )
+        };
+        if n < 0 {
+            return Err(n);
+        }
+        let len = (n as usize).min(buf.len());
+        Ok(alloc::string::String::from_utf8_lossy(&buf[..len]).into_owned())
+    }
+
+    /// Install a read-only `EFI_SIMPLE_FILE_SYSTEM_PROTOCOL` for this mounted
+    /// filesystem onto `target_handle` (or a freshly created UEFI handle if `None`).
+    pub fn install_sfs(&mut self, target_handle: Option<Handle>) -> Result<Handle, i32> {
+        let mut h: *mut c_void = target_handle.map_or(ptr::null_mut(), |x| x.as_ptr());
+        let rc = unsafe { udrv_fs_install_sfs(self.raw, &mut h) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        unsafe { Handle::from_ptr(h) }.ok_or(-5)
+    }
+
+    pub fn uninstall_sfs(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { udrv_fs_uninstall_sfs(self.raw) };
+        }
+    }
+
+    pub fn close(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { udrv_fs_close(self.raw) };
+            self.raw = ptr::null_mut();
+        }
+    }
+}
+
+impl Drop for DdeFs {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 

@@ -1181,6 +1181,9 @@ static inline void print_hex_dump(const char *level, const char *prefix_str, int
  * Memory allocation (kmalloc / vmalloc / pages)
  * -------------------------------------------------------------------------- */
 #define GFP_KERNEL      0x01u
+#define GFP_NOFS        GFP_KERNEL
+#define GFP_NOIO        GFP_KERNEL
+#define GFP_NOWAIT      GFP_ATOMIC
 #define GFP_ATOMIC      0x02u
 #define GFP_DMA         0x04u
 #define GFP_DMA32       0x08u
@@ -1227,22 +1230,41 @@ static inline void *kvmemdup(const void *src, size_t len, gfp_t gfp) {
 }
 
 /* Minimal kmem_cache backed by kmalloc/kfree */
-#define SLAB_HWCACHE_ALIGN 0x00002000UL
-struct kmem_cache { size_t obj_size; };
+#define SLAB_HWCACHE_ALIGN   0x00002000UL
+#define SLAB_RECLAIM_ACCOUNT 0x00020000UL
+#define SLAB_ACCOUNT         0x00400000UL
+#define SLAB_MEM_SPREAD      0x00000000UL
+struct kmem_cache {
+    size_t obj_size;
+    void (*ctor)(void *);
+};
 static inline struct kmem_cache *kmem_cache_create(const char *name, unsigned int size,
                                                    unsigned int align, unsigned int flags,
                                                    void (*ctor)(void *)) {
-    (void)name; (void)align; (void)flags; (void)ctor;
+    (void)name; (void)align; (void)flags;
     struct kmem_cache *s = (struct kmem_cache *)kzalloc(sizeof(*s), GFP_KERNEL);
-    if (s) s->obj_size = size;
+    if (s) {
+        s->obj_size = size;
+        s->ctor = ctor;
+    }
     return s;
+}
+static inline struct kmem_cache *kmem_cache_create_usercopy(const char *name, unsigned int size,
+                                                            unsigned int align, unsigned int flags,
+                                                            unsigned int useroffset, unsigned int usersize,
+                                                            void (*ctor)(void *)) {
+    (void)useroffset; (void)usersize;
+    return kmem_cache_create(name, size, align, flags, ctor);
 }
 static inline void kmem_cache_destroy(struct kmem_cache *s) { kfree(s); }
 static inline void *kmem_cache_alloc(struct kmem_cache *s, gfp_t gfp) {
-    return s ? kmalloc(s->obj_size, gfp) : NULL;
+    if (!s) return NULL;
+    void *p = kzalloc(s->obj_size, gfp);
+    if (p && s->ctor) s->ctor(p);
+    return p;
 }
 static inline void *kmem_cache_zalloc(struct kmem_cache *s, gfp_t gfp) {
-    return s ? kzalloc(s->obj_size, gfp) : NULL;
+    return kmem_cache_alloc(s, gfp | __GFP_ZERO);
 }
 static inline void kmem_cache_free(struct kmem_cache *s, void *x) { (void)s; kfree(x); }
 
@@ -1259,12 +1281,16 @@ static inline unsigned int get_order(unsigned long size) {
     return order;
 }
 
-/* Identity-mapped struct page representation */
+/* Identity-mapped struct page representation (also backs struct folio for VFS) */
 struct page_pool;
+struct address_space;
 struct page {
     void *virt_addr;
     unsigned int order;
+    unsigned long flags;
     unsigned long private;
+    struct address_space *mapping;
+    unsigned long index;
     atomic_t _refcount;
     struct page_pool *pp;
 };
@@ -3195,11 +3221,11 @@ typedef void (*dde_exitcall_t)(void);
 
 #define module_init(fn) \
     static const dde_initcall_t __dde_init_##fn \
-        __attribute__((used, section("dde_initcalls"), aligned(8))) = (fn)
+        __attribute__((used, section("dde_initcalls"), aligned(8))) = (fn);
 
 #define module_exit(fn) \
     static const dde_exitcall_t __dde_exit_##fn \
-        __attribute__((used, section("dde_exitcalls"), aligned(8))) = (fn)
+        __attribute__((used, section("dde_exitcalls"), aligned(8))) = (fn);
 
 #define subsys_initcall(fn) module_init(fn)
 #define core_initcall(fn)   module_init(fn)
@@ -3211,6 +3237,7 @@ typedef void (*dde_exitcall_t)(void);
 #define MODULE_AUTHOR(x)
 #define MODULE_DESCRIPTION(x)
 #define MODULE_LICENSE(x)
+#define MODULE_INFO(tag, info)
 #define MODULE_VERSION(x)
 #define MODULE_DEVICE_TABLE(type, name)
 #define MODULE_PARM_DESC(parm, desc)

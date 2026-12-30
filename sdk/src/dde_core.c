@@ -89,6 +89,43 @@ __attribute__((weak)) int32_t dde_mac80211_disconnect(void) { return -EOPNOTSUPP
 __attribute__((weak)) int32_t dde_mac80211_status(struct dde_wifi_status *o) { (void)o; return -EOPNOTSUPP; }
 __attribute__((weak)) int     dde_post_probe_attach_sim80211(const u8 mac[6]) { (void)mac; return 0; }
 
+/* Optional VFS weak defaults (overridden strongly when linked into filesystem .udrv). */
+__attribute__((weak)) bool        dde_is_fs_module(void) { return false; }
+__attribute__((weak)) const char *dde_vfs_fs_name(void) { return ""; }
+__attribute__((weak)) int32_t     dde_vfs_mount(uint32_t flags) { (void)flags; return -EOPNOTSUPP; }
+__attribute__((weak)) void        dde_vfs_unmount(void) {}
+__attribute__((weak)) int32_t     dde_vfs_stat(const char *p, struct dde_fs_stat *s) { (void)p; (void)s; return -EOPNOTSUPP; }
+__attribute__((weak)) int32_t     dde_vfs_readdir(const char *p, struct dde_fs_dirent *e, size_t m, size_t o) {
+    (void)p; (void)e; (void)m; (void)o; return -EOPNOTSUPP;
+}
+__attribute__((weak)) int64_t     dde_vfs_read(const char *p, uint64_t o, void *b, size_t l) {
+    (void)p; (void)o; (void)b; (void)l; return -EOPNOTSUPP;
+}
+__attribute__((weak)) int32_t     dde_vfs_readlink(const char *p, char *b, size_t c) {
+    (void)p; (void)b; (void)c; return -EOPNOTSUPP;
+}
+
+int32_t dde_host_block_info(uint64_t *out_byte_size, uint32_t *out_block_size) {
+    if (!g_ops || !(g_ops->flags & DDE_HOST_FLAG_BLOCK_IO) || !g_ops->block_info) {
+        return -ENODEV;
+    }
+    return g_ops->block_info(g_ops->ctx, out_byte_size, out_block_size);
+}
+
+int32_t dde_host_block_read(uint64_t byte_offset, void *buf, size_t len) {
+    if (!g_ops || !(g_ops->flags & DDE_HOST_FLAG_BLOCK_IO) || !g_ops->block_read) {
+        return -ENODEV;
+    }
+    return g_ops->block_read(g_ops->ctx, byte_offset, buf, len);
+}
+
+int32_t dde_host_block_write(uint64_t byte_offset, const void *buf, size_t len) {
+    if (!g_ops || !(g_ops->flags & DDE_HOST_FLAG_BLOCK_IO) || !g_ops->block_write) {
+        return -EROFS;
+    }
+    return g_ops->block_write(g_ops->ctx, byte_offset, buf, len);
+}
+
 void dde_core_set_rx_interceptor(bool (*fn)(const uint8_t *frame, size_t len)) {
     g_rx_interceptor = fn;
 }
@@ -288,7 +325,18 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
         case 'p': {
             const void *ptr = va_arg(ap, const void *);
             if (*fmt == 'M' && ptr) { fmt++; fmt_mac(buf, size, &pos, (const u8 *)ptr); }
-            else { fmt_str(buf, size, &pos, "0x"); fmt_uint(buf, size, &pos, (u64)(uintptr_t)ptr, 16, false, 0, '0'); }
+            else if (*fmt == 'V' && ptr) {
+                fmt++;
+                const struct va_format *vaf = (const struct va_format *)ptr;
+                if (vaf->fmt && vaf->va) {
+                    char tmp[256];
+                    va_list cp;
+                    va_copy(cp, *vaf->va);
+                    vsnprintf(tmp, sizeof(tmp), vaf->fmt, cp);
+                    va_end(cp);
+                    fmt_str(buf, size, &pos, tmp);
+                }
+            } else { fmt_str(buf, size, &pos, "0x"); fmt_uint(buf, size, &pos, (u64)(uintptr_t)ptr, 16, false, 0, '0'); }
             break;
         }
         default:
@@ -1799,6 +1847,7 @@ static int32_t dde_link_up_impl(void) {
 }
 
 static void dde_shutdown_impl(void) {
+    if (dde_is_fs_module()) dde_vfs_unmount();
     unwind_active_device();
     for (const dde_exitcall_t *fn = __stop_dde_exitcalls; fn > __start_dde_exitcalls; ) {
         --fn;
@@ -1840,6 +1889,15 @@ int32_t dde_module_entry(const struct dde_host_ops *ops, struct dde_driver_api *
         .wifi_connect = dde_mac80211_connect,
         .wifi_disconnect = dde_mac80211_disconnect,
         .wifi_status = dde_mac80211_status,
+        .is_fs = dde_is_fs_module() ? 1u : 0u,
+        .fs_flags = DDE_FS_MOUNT_RDONLY,
+        .fs_name = dde_is_fs_module() ? dde_vfs_fs_name() : NULL,
+        .fs_mount = dde_vfs_mount,
+        .fs_unmount = dde_vfs_unmount,
+        .fs_stat = dde_vfs_stat,
+        .fs_readdir = dde_vfs_readdir,
+        .fs_read = dde_vfs_read,
+        .fs_readlink = dde_vfs_readlink,
     };
     return 0;
 }

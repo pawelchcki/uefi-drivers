@@ -165,7 +165,7 @@ fn main() {
 
     // Note: mem.c is intentionally excluded because Rust's compiler_builtins
     // provides memcpy/memset/memcmp/memmove on x86_64-unknown-uefi.
-    let sources = ["elf.c", "pci.c", "host.c"];
+    let sources = ["elf.c", "pci.c", "block.c", "fs_sfs.c", "host.c"];
     let mut objs = Vec::with_capacity(sources.len());
     for name in &sources {
         let src = host_c_dir.join("src").join(name);

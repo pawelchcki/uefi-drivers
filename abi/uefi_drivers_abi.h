@@ -34,6 +34,30 @@
 #define DDE_WIFI_SEC_OPEN 0u
 #define DDE_WIFI_SEC_WPA2 1u
 
+#define DDE_FS_TYPE_UNKNOWN 0u
+#define DDE_FS_TYPE_REG     1u
+#define DDE_FS_TYPE_DIR     2u
+#define DDE_FS_TYPE_LNK     3u
+
+#define DDE_FS_MOUNT_RDONLY (1u << 0)
+
+struct dde_fs_stat {
+    uint64_t ino;
+    uint64_t size;
+    uint64_t mtime_sec;
+    uint32_t mode;
+    uint32_t type; /* DDE_FS_TYPE_* */
+};
+
+struct dde_fs_dirent {
+    uint64_t ino;
+    uint64_t size;
+    uint32_t type; /* DDE_FS_TYPE_* */
+    uint16_t name_len;
+    uint16_t reserved;
+    char     name[256];
+};
+
 struct dde_wifi_bss {
     uint8_t  bssid[6];
     uint8_t  ssid_len;
@@ -69,6 +93,7 @@ struct dde_pci_desc {
 };
 
 #define DDE_HOST_FLAG_DMA_ADDR (1u << 0)
+#define DDE_HOST_FLAG_BLOCK_IO (1u << 1)
 
 struct dde_host_ops {
     uint32_t abi_version;
@@ -96,6 +121,14 @@ struct dde_host_ops {
      * returned by EFI_PCI_IO_PROTOCOL.Map().
      */
     uint64_t (UDRV_SYSV_ABI *dma_addr)(void *ctx, const void *cpu_addr);
+
+    /* Optional (valid when flags & DDE_HOST_FLAG_BLOCK_IO): byte-addressed
+     * synchronous block device I/O backed by UEFI EFI_BLOCK_IO_PROTOCOL /
+     * EFI_DISK_IO_PROTOCOL for Linux filesystem (.udrv) drivers.
+     */
+    int32_t  (UDRV_SYSV_ABI *block_info)(void *ctx, uint64_t *out_byte_size, uint32_t *out_block_size);
+    int32_t  (UDRV_SYSV_ABI *block_read)(void *ctx, uint64_t byte_offset, void *buf, size_t len);
+    int32_t  (UDRV_SYSV_ABI *block_write)(void *ctx, uint64_t byte_offset, const void *buf, size_t len);
 };
 
 struct dde_driver_api {
@@ -117,6 +150,25 @@ struct dde_driver_api {
                                           const uint8_t *pass, size_t pass_len);
     int32_t (UDRV_SYSV_ABI *wifi_disconnect)(void);
     int32_t (UDRV_SYSV_ABI *wifi_status)(struct dde_wifi_status *out_status);
+
+    /* Optional Filesystem (VFS) extensions (populated when is_fs != 0). */
+    uint32_t    is_fs;
+    uint32_t    fs_flags;
+    const char *fs_name;
+    int32_t (UDRV_SYSV_ABI *fs_mount)(uint32_t flags);
+    void    (UDRV_SYSV_ABI *fs_unmount)(void);
+    int32_t (UDRV_SYSV_ABI *fs_stat)(const char *path, struct dde_fs_stat *out_stat);
+    int32_t (UDRV_SYSV_ABI *fs_readdir)(const char *path,
+                                        struct dde_fs_dirent *out_entries,
+                                        size_t max_entries,
+                                        size_t offset);
+    int64_t (UDRV_SYSV_ABI *fs_read)(const char *path,
+                                     uint64_t offset,
+                                     void *buf,
+                                     size_t len);
+    int32_t (UDRV_SYSV_ABI *fs_readlink)(const char *path,
+                                         char *out_buf,
+                                         size_t buf_cap);
 };
 
 /* Entry point of every .udrv ELF64 PIE module (SysV AMD64 ABI). */

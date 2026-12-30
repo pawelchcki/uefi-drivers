@@ -105,12 +105,22 @@ def stage_upstream_headers(manifest: dict, linux_src: pathlib.Path, out_dir: pat
         if not src.is_file():
             raise FileNotFoundError(f"Missing upstream Linux virtio header: {src}")
         shutil.copyfile(src, virtio_linux_dir / src.name)
+    for rel in manifest.get("upstream_fs_linux_headers", []):
+        src = linux_src / rel
+        if not src.is_file():
+            raise FileNotFoundError(f"Missing upstream Linux fs header: {src}")
+        shutil.copyfile(src, virtio_linux_dir / src.name)
     virtio_uapi_dir = hdr_dir / "uapi" / "linux"
     virtio_uapi_dir.mkdir(parents=True, exist_ok=True)
     for rel in manifest.get("upstream_virtio_uapi_headers", []):
         src = linux_src / rel
         if not src.is_file():
             raise FileNotFoundError(f"Missing upstream Linux uapi virtio header: {src}")
+        shutil.copyfile(src, virtio_uapi_dir / src.name)
+    for rel in manifest.get("upstream_fs_uapi_headers", []):
+        src = linux_src / rel
+        if not src.is_file():
+            raise FileNotFoundError(f"Missing upstream Linux uapi fs header: {src}")
         shutil.copyfile(src, virtio_uapi_dir / src.name)
 
 
@@ -159,6 +169,9 @@ def build_driver(
     sources = [str(SDK_DIR / s) for s in manifest["core_sources"]]
     if drv.get("is_wifi"):
         sources.extend(str(SDK_DIR / s) for s in manifest["wifi_core_sources"])
+    if drv.get("is_fs"):
+        cflags.extend(["-DDDE_VFS_MODULE", "-fshort-wchar"])
+        sources.extend(str(SDK_DIR / s) for s in manifest.get("fs_core_sources", []))
     sources.extend(str(SDK_DIR / s) for s in drv.get("stubs", []))
     sources.extend(str(linux_src / s) for s in drv.get("linux_sources", []))
 

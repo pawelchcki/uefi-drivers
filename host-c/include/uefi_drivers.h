@@ -39,8 +39,24 @@ typedef void (*udrv_log_fn)(void *ctx, uint32_t level, const char *msg, size_t l
 typedef int32_t (*udrv_fw_fn)(void *ctx, const char *name,
                               uint8_t **out_data, size_t *out_len);
 
+struct udrv_block_dev {
+    EFI_HANDLE             handle;
+    EFI_BLOCK_IO_PROTOCOL *block_io;
+    EFI_DISK_IO_PROTOCOL  *disk_io;
+    uint32_t               media_id;
+    uint32_t               block_size;
+    uint32_t               io_align;
+    uint8_t                is_partition;
+    uint8_t                read_only;
+    uint8_t                removable;
+    uint8_t                reserved;
+    uint64_t               last_block;
+    uint64_t               byte_size;
+};
+
 struct udrv_module;
 struct udrv_net;
+struct udrv_fs;
 
 /* PCI enumeration & OVMF SNP check */
 size_t udrv_pci_find(EFI_BOOT_SERVICES *bs, EFI_HANDLE image_handle,
@@ -92,6 +108,39 @@ int32_t  udrv_net_wifi_disconnect(struct udrv_net *net);
 int32_t  udrv_net_wifi_status(struct udrv_net *net, struct dde_wifi_status *out_status);
 
 void     udrv_net_close(struct udrv_net *net);
+
+/* Block device enumeration & byte-addressed I/O */
+size_t   udrv_block_find(EFI_BOOT_SERVICES *bs, EFI_HANDLE image_handle,
+                         struct udrv_block_dev *out_devs, size_t max_devs);
+int32_t  udrv_block_read(EFI_BOOT_SERVICES *bs, const struct udrv_block_dev *dev,
+                         uint64_t byte_offset, void *buf, size_t len);
+
+/* High-level Linux filesystem (.udrv) API */
+struct udrv_fs *udrv_fs_open(EFI_BOOT_SERVICES *bs,
+                             const void *elf_bytes, size_t elf_len,
+                             const struct udrv_block_dev *dev,
+                             uint32_t mount_flags,
+                             udrv_log_fn log_fn, void *log_ctx);
+struct udrv_fs *udrv_fs_open_auto(EFI_BOOT_SERVICES *bs,
+                                  const void *elf_bytes, size_t elf_len,
+                                  const struct udrv_block_dev *devs, size_t num_devs,
+                                  uint32_t mount_flags,
+                                  udrv_log_fn log_fn, void *log_ctx,
+                                  size_t *out_matched_idx);
+const char *udrv_fs_name(const struct udrv_fs *fs);
+uint64_t udrv_fs_byte_size(const struct udrv_fs *fs);
+uint32_t udrv_fs_block_size(const struct udrv_fs *fs);
+int32_t  udrv_fs_stat(struct udrv_fs *fs, const char *path, struct dde_fs_stat *out_stat);
+int32_t  udrv_fs_readdir(struct udrv_fs *fs, const char *path,
+                         struct dde_fs_dirent *out_entries,
+                         size_t max_entries, size_t offset);
+int64_t  udrv_fs_read(struct udrv_fs *fs, const char *path,
+                      uint64_t offset, void *buf, size_t len);
+int32_t  udrv_fs_readlink(struct udrv_fs *fs, const char *path,
+                          char *out_buf, size_t buf_cap);
+int32_t  udrv_fs_install_sfs(struct udrv_fs *fs, EFI_HANDLE *inout_handle);
+void     udrv_fs_uninstall_sfs(struct udrv_fs *fs);
+void     udrv_fs_close(struct udrv_fs *fs);
 
 /* Internal PCI helpers (used by host.c) */
 uint32_t udrv_pci_read_cfg(EFI_PCI_IO_PROTOCOL *pci, uint32_t offset, uint32_t width);
