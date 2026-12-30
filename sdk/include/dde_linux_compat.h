@@ -1582,6 +1582,7 @@ struct scatterlist {
     unsigned long page_link;
     unsigned int  offset;
     unsigned int  length;
+    phys_addr_t   cpu_address;
     dma_addr_t    dma_address;
     unsigned int  dma_length;
 };
@@ -1606,7 +1607,8 @@ static inline void sg_set_page(struct scatterlist *sg, struct page *page, unsign
     sg_assign_page(sg, page);
     sg->offset = offset;
     sg->length = len;
-    sg->dma_address = (dma_addr_t)((uintptr_t)page_address(page) + offset);
+    sg->cpu_address = (phys_addr_t)((uintptr_t)page_address(page) + offset);
+    sg->dma_address = (dma_addr_t)sg->cpu_address;
     sg->dma_length = len;
 }
 static inline void sg_set_buf(struct scatterlist *sg, const void *buf, unsigned int buflen) {
@@ -1615,18 +1617,19 @@ static inline void sg_set_buf(struct scatterlist *sg, const void *buf, unsigned 
         unsigned int off = (unsigned int)((uintptr_t)buf - (uintptr_t)page_address(pg));
         sg_set_page(sg, pg, buflen, off);
     } else {
-        /* Fallback for kmalloc/stack buffers not in tracked pages: store raw pointer in dma_address */
+        /* Fallback for kmalloc/stack buffers not in tracked pages: preserve CPU address separately from DMA IOVA */
         sg->page_link = sg->page_link & SG_PAGE_LINK_MASK;
         sg->offset = (unsigned int)((uintptr_t)buf & (PAGE_SIZE - 1));
         sg->length = buflen;
+        sg->cpu_address = (phys_addr_t)(uintptr_t)buf;
         sg->dma_address = (dma_addr_t)(uintptr_t)buf;
         sg->dma_length = buflen;
     }
 }
 static inline phys_addr_t sg_phys(const struct scatterlist *sg) {
-    if (sg->dma_address) return (phys_addr_t)sg->dma_address;
     struct page *pg = sg_page(sg);
-    return pg ? (phys_addr_t)((uintptr_t)page_address(pg) + sg->offset) : 0;
+    if (pg) return (phys_addr_t)((uintptr_t)page_address(pg) + sg->offset);
+    return sg->cpu_address;
 }
 static inline void *sg_virt(const struct scatterlist *sg) {
     return (void *)(uintptr_t)sg_phys(sg);
