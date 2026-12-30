@@ -1703,8 +1703,29 @@ static int bring_up_netdev(void) {
     return dde_post_probe_attach_sim80211(g_active_netdev->dev_addr);
 }
 
+static void unwind_active_device(void) {
+    if (dde_mac80211_has_hw()) dde_mac80211_close();
+    g_rx_interceptor = NULL;
+    if (g_active_netdev && g_active_netdev->running &&
+        g_active_netdev->netdev_ops && g_active_netdev->netdev_ops->ndo_stop) {
+        g_active_netdev->running = false;
+        g_active_netdev->flags &= ~IFF_UP;
+        g_active_netdev->netdev_ops->ndo_stop(g_active_netdev);
+    }
+    if (g_probed && g_active_drv && g_active_drv->remove) {
+        g_active_drv->remove(&g_active_pdev);
+        g_probed = false;
+    }
+    g_probed = false;
+    g_active_drv = NULL;
+    g_active_netdev = NULL;
+    g_num_timers = g_num_works = g_num_napis = g_num_tasklets = 0;
+    memset(g_irqs, 0, sizeof(g_irqs));
+}
+
 static int32_t dde_probe_pci_impl(const struct dde_pci_desc *desc) {
     if (!desc) return -EINVAL;
+    unwind_active_device();
     init_active_pdev(desc);
 
     for (int i = 0; i < g_num_pci_drivers; i++) {
@@ -1714,7 +1735,11 @@ static int32_t dde_probe_pci_impl(const struct dde_pci_desc *desc) {
 
         printk("dde: probing %04x:%04x with driver %s\n", desc->vendor, desc->device, drv->name ? drv->name : "?");
         int rc = drv->probe(&g_active_pdev, id);
-        if (rc != 0) { printk("dde: probe failed rc=%d\n", rc); return rc; }
+        if (rc != 0) {
+            printk("dde: probe failed rc=%d\n", rc);
+            unwind_active_device();
+            return rc;
+        }
         g_active_drv = drv;
         g_probed = true;
 
@@ -1734,14 +1759,21 @@ static int32_t dde_probe_pci_impl(const struct dde_pci_desc *desc) {
         }
 
         rc = bring_up_netdev();
-        if (rc != 0) return rc;
+        if (rc != 0) {
+            unwind_active_device();
+            return rc;
+        }
         if (dde_mac80211_has_hw()) {
             rc = dde_mac80211_open();
-            if (rc != 0) printk("dde: mac80211_open failed rc=%d\n", rc);
+            if (rc != 0) {
+                printk("dde: mac80211_open failed rc=%d\n", rc);
+                unwind_active_device();
+            }
             return rc;
         }
         if (!g_active_netdev) {
             printk("dde: probe finished without netdev or mac80211 hw\n");
+            unwind_active_device();
             return -ENODEV;
         }
         return 0;
@@ -1767,24 +1799,11 @@ static int32_t dde_link_up_impl(void) {
 }
 
 static void dde_shutdown_impl(void) {
-    if (dde_mac80211_has_hw()) dde_mac80211_close();
-    g_rx_interceptor = NULL;
-    if (g_active_netdev && g_active_netdev->running &&
-        g_active_netdev->netdev_ops && g_active_netdev->netdev_ops->ndo_stop) {
-        g_active_netdev->running = false;
-        g_active_netdev->flags &= ~IFF_UP;
-        g_active_netdev->netdev_ops->ndo_stop(g_active_netdev);
-    }
-    if (g_probed && g_active_drv && g_active_drv->remove) {
-        g_active_drv->remove(&g_active_pdev);
-        g_probed = false;
-    }
+    unwind_active_device();
     for (const dde_exitcall_t *fn = __stop_dde_exitcalls; fn > __start_dde_exitcalls; ) {
         --fn;
         if (*fn) (*fn)();
     }
-    g_active_drv = NULL;
-    g_active_netdev = NULL;
 }
 
 __attribute__((visibility("default")))

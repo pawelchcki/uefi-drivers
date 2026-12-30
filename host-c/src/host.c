@@ -176,33 +176,36 @@ static void *alloc_dma_pages_raw(struct udrv_host_state *st, size_t pages)
         EFI_STATUS arc = st->pci_io->AllocateBuffer(
             st->pci_io, AllocateAnyPages, EfiBootServicesData,
             (UINTN)pages, &ptr, 0ULL);
-        if (!EFI_ERROR(arc) && ptr) {
-            via_pci = 1;
-            UINTN req_bytes = (UINTN)(pages * 4096u);
-            UINTN nbytes = req_bytes;
-            EFI_STATUS mrc = st->pci_io->Map(
-                st->pci_io, EfiPciIoOperationBusMasterCommonBuffer,
-                ptr, &nbytes, &dev_addr, &mapping);
-            if (!EFI_ERROR(mrc) && nbytes >= req_bytes) {
-                mapped = 1;
-                if (!st->dma_logged) {
-                    st->dma_logged = 1;
-                    log_dma_hex(st, "host: pci dma map ok",
-                                (uint64_t)(uintptr_t)ptr, (uint64_t)dev_addr,
-                                (uint64_t)pages);
-                }
-            } else {
-                if (!EFI_ERROR(mrc) && mapping && st->pci_io->Unmap) {
-                    (void)st->pci_io->Unmap(st->pci_io, mapping);
-                    mapping = NULL;
-                }
-                if (!st->dma_logged) {
-                    st->dma_logged = 1;
-                    log_dma_hex(st, "host: pci dma map err",
-                                (uint64_t)mrc, (uint64_t)(uintptr_t)ptr,
-                                (uint64_t)pages);
-                }
+        if (EFI_ERROR(arc) || !ptr) {
+            return NULL;
+        }
+        via_pci = 1;
+        UINTN req_bytes = (UINTN)(pages * 4096u);
+        UINTN nbytes = req_bytes;
+        EFI_STATUS mrc = st->pci_io->Map(
+            st->pci_io, EfiPciIoOperationBusMasterCommonBuffer,
+            ptr, &nbytes, &dev_addr, &mapping);
+        if (EFI_ERROR(mrc) || nbytes < req_bytes) {
+            if (!EFI_ERROR(mrc) && mapping && st->pci_io->Unmap) {
+                (void)st->pci_io->Unmap(st->pci_io, mapping);
             }
+            if (st->pci_io->FreeBuffer) {
+                (void)st->pci_io->FreeBuffer(st->pci_io, (UINTN)pages, ptr);
+            }
+            if (!st->dma_logged) {
+                st->dma_logged = 1;
+                log_dma_hex(st, "host: pci dma map err",
+                            (uint64_t)mrc, (uint64_t)(uintptr_t)ptr,
+                            (uint64_t)pages);
+            }
+            return NULL;
+        }
+        mapped = 1;
+        if (!st->dma_logged) {
+            st->dma_logged = 1;
+            log_dma_hex(st, "host: pci dma map ok",
+                        (uint64_t)(uintptr_t)ptr, (uint64_t)dev_addr,
+                        (uint64_t)pages);
         }
     }
 
