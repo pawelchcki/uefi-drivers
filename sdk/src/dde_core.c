@@ -24,8 +24,11 @@ extern const dde_exitcall_t __stop_dde_exitcalls[]  __attribute__((visibility("h
 #define MAX_WORKS       64
 #define MAX_NAPIS       8
 #define MAX_TASKLETS    16
-#define MAX_KTHREADS    8
-#define MAX_TRACKED_PAGES 4096
+#define MAX_KTHREADS      8
+#define MAX_TRACKED_PAGES 8192
+#define PAGE_HASH_BITS    14
+#define PAGE_HASH_SIZE    (1u << PAGE_HASH_BITS)
+#define PAGE_HASH_MASK    (PAGE_HASH_SIZE - 1u)
 
 volatile unsigned long jiffies = 0;
 
@@ -37,8 +40,55 @@ static int g_num_kthreads = 0;
 static void *g_main_sp = NULL;
 static struct task_struct *g_current_kthread = NULL;
 
-static struct page *g_tracked_pages[MAX_TRACKED_PAGES];
-static int g_num_tracked_pages = 0;
+struct dde_page_hash_slot {
+    uintptr_t    pfn;
+    struct page *pg;
+};
+static struct dde_page_hash_slot g_page_hash[PAGE_HASH_SIZE];
+static size_t g_num_tracked_pages = 0;
+
+static inline size_t dde_pfn_hash(uintptr_t pfn) {
+    return (size_t)(((uint64_t)pfn * 0x9e3779b97f4a7c15ULL) >> (64 - PAGE_HASH_BITS));
+}
+
+static void page_hash_insert(uintptr_t pfn, struct page *pg) {
+    size_t idx = dde_pfn_hash(pfn);
+    while (g_page_hash[idx].pg != NULL) {
+        if (g_page_hash[idx].pfn == pfn) {
+            g_page_hash[idx].pg = pg;
+            return;
+        }
+        idx = (idx + 1u) & PAGE_HASH_MASK;
+    }
+    g_page_hash[idx].pfn = pfn;
+    g_page_hash[idx].pg = pg;
+    g_num_tracked_pages++;
+}
+
+static void page_hash_remove(uintptr_t pfn, const struct page *pg) {
+    size_t idx = dde_pfn_hash(pfn);
+    while (g_page_hash[idx].pg != NULL) {
+        if (g_page_hash[idx].pfn == pfn && g_page_hash[idx].pg == pg) {
+            g_page_hash[idx].pg = NULL;
+            g_page_hash[idx].pfn = 0;
+            if (g_num_tracked_pages > 0) g_num_tracked_pages--;
+            size_t hole = idx;
+            size_t j = (hole + 1u) & PAGE_HASH_MASK;
+            while (g_page_hash[j].pg != NULL) {
+                size_t k = dde_pfn_hash(g_page_hash[j].pfn);
+                if (((j - k) & PAGE_HASH_MASK) >= ((j - hole) & PAGE_HASH_MASK)) {
+                    g_page_hash[hole] = g_page_hash[j];
+                    g_page_hash[j].pg = NULL;
+                    g_page_hash[j].pfn = 0;
+                    hole = j;
+                }
+                j = (j + 1u) & PAGE_HASH_MASK;
+            }
+            return;
+        }
+        idx = (idx + 1u) & PAGE_HASH_MASK;
+    }
+}
 
 static struct tasklet_struct *g_tasklets[MAX_TASKLETS];
 static int g_num_tasklets = 0;
@@ -457,6 +507,7 @@ void  kvfree(const void *addr) { kfree(addr); }
 struct page *alloc_pages(gfp_t gfp_mask, unsigned int order) {
     if (!g_ops || !g_ops->alloc_pages) return NULL;
     size_t npages = (size_t)1u << order;
+    if (g_num_tracked_pages + npages > MAX_TRACKED_PAGES) return NULL;
     void *mem = g_ops->alloc_pages(g_ops->ctx, npages);
     if (!mem) return NULL;
     struct page *pg = (struct page *)kzalloc(sizeof(*pg), gfp_mask);
@@ -467,22 +518,24 @@ struct page *alloc_pages(gfp_t gfp_mask, unsigned int order) {
     pg->virt_addr = mem;
     pg->order = order;
     atomic_set(&pg->_refcount, 1);
-    for (int i = 0; i < g_num_tracked_pages; i++) {
-        if (!g_tracked_pages[i]) { g_tracked_pages[i] = pg; return pg; }
-    }
-    if (g_num_tracked_pages < MAX_TRACKED_PAGES) {
-        g_tracked_pages[g_num_tracked_pages++] = pg;
+    uintptr_t base_pfn = (uintptr_t)mem >> PAGE_SHIFT;
+    for (size_t k = 0; k < npages; k++) {
+        page_hash_insert(base_pfn + k, pg);
     }
     return pg;
 }
 
 void __free_pages(struct page *page, unsigned int order) {
     if (!page) return;
-    for (int i = 0; i < g_num_tracked_pages; i++) {
-        if (g_tracked_pages[i] == page) { g_tracked_pages[i] = NULL; break; }
-    }
-    if (page->virt_addr && g_ops && g_ops->free_pages) {
-        g_ops->free_pages(g_ops->ctx, page->virt_addr, (size_t)1u << order);
+    if (page->virt_addr) {
+        size_t npages = (size_t)1u << order;
+        uintptr_t base_pfn = (uintptr_t)page->virt_addr >> PAGE_SHIFT;
+        for (size_t k = 0; k < npages; k++) {
+            page_hash_remove(base_pfn + k, page);
+        }
+        if (g_ops && g_ops->free_pages) {
+            g_ops->free_pages(g_ops->ctx, page->virt_addr, npages);
+        }
     }
     kfree(page);
 }
@@ -504,13 +557,12 @@ void free_pages_exact(void *virt, size_t size) {
 }
 
 struct page *virt_to_head_page(const void *x) {
-    uintptr_t addr = (uintptr_t)x;
-    for (int i = 0; i < g_num_tracked_pages; i++) {
-        struct page *pg = g_tracked_pages[i];
-        if (!pg || !pg->virt_addr) continue;
-        uintptr_t base = (uintptr_t)pg->virt_addr;
-        size_t sz = PAGE_SIZE << pg->order;
-        if (addr >= base && addr < base + sz) return pg;
+    if (!x) return NULL;
+    uintptr_t pfn = (uintptr_t)x >> PAGE_SHIFT;
+    size_t idx = dde_pfn_hash(pfn);
+    while (g_page_hash[idx].pg != NULL) {
+        if (g_page_hash[idx].pfn == pfn) return g_page_hash[idx].pg;
+        idx = (idx + 1u) & PAGE_HASH_MASK;
     }
     return NULL;
 }
@@ -1248,7 +1300,10 @@ void *netdev_alloc_frag(unsigned int fragsz) {
 }
 
 void skb_free_frag(void *addr) {
-    kfree(addr);
+    if (!addr) return;
+    struct page *pg = virt_to_head_page(addr);
+    if (pg) put_page(pg);
+    else kfree(addr);
 }
 
 int skb_to_sgvec(struct sk_buff *skb, struct scatterlist *sg, int offset, int len) {
@@ -1305,7 +1360,11 @@ void dev_kfree_skb(struct sk_buff *skb) {
     for (unsigned short i = 0; i < skb->shinfo.nr_frags; i++) {
         if (skb->shinfo.frags[i].page) put_page(skb->shinfo.frags[i].page);
     }
-    if (skb->head) kfree(skb->head);
+    if (skb->head) {
+        struct page *pg = virt_to_head_page(skb->head);
+        if (pg) put_page(pg);
+        else kfree(skb->head);
+    }
     kfree(skb);
 }
 void dev_kfree_skb_any(struct sk_buff *skb) { dev_kfree_skb(skb); }
@@ -1871,7 +1930,9 @@ int32_t dde_module_entry(const struct dde_host_ops *ops, struct dde_driver_api *
     if (dde_is_fs_module() && !has_block_io) return -ENOSYS;
     g_ops = ops;
     g_num_pci_drivers = g_num_timers = g_num_works = g_num_napis = 0;
-    g_num_tasklets = g_num_kthreads = g_num_tracked_pages = 0;
+    g_num_tasklets = g_num_kthreads = 0;
+    g_num_tracked_pages = 0;
+    memset(g_page_hash, 0, sizeof(g_page_hash));
     g_current_kthread = NULL;
     g_rx_interceptor = NULL;
     (void)dde_jiffies();
