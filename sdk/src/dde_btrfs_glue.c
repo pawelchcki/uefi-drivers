@@ -720,17 +720,6 @@ const struct inode_operations simple_dir_inode_operations = { 0 };
 const struct file_operations simple_dir_operations = { 0 };
 const struct export_operations btrfs_export_ops = { 0 };
 
-/* Real bio_split for chunk/stripe-crossing reads */
-struct bio *bio_split(struct bio *bio, int sectors, gfp_t gfp, struct bio_set *bs) {
-    if (!bio || sectors <= 0) return NULL;
-    struct bio *split = bio_alloc_clone(bio->bi_bdev, bio, gfp, bs);
-    if (!split) return NULL;
-    u32 split_bytes = (u32)sectors << SECTOR_SHIFT;
-    bio_trim(split, 0, (sector_t)sectors);
-    bio_advance(bio, split_bytes);
-    return split;
-}
-
 /* Synchronous btrfs workqueue (executes read/endio callbacks immediately) */
 struct btrfs_workqueue {
     struct btrfs_fs_info *fs_info;

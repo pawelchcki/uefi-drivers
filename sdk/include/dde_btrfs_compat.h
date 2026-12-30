@@ -822,9 +822,6 @@ static inline s64 atomic64_cmpxchg(atomic64_t *v, s64 old, s64 n) {
 /* BIO / block helpers */
 static inline bool bdev_nonrot(const struct block_device *bdev) { (void)bdev; return true; }
 static inline bool op_is_sync(blk_opf_t opf) { (void)opf; return true; }
-static inline sector_t bio_end_sector(const struct bio *bio) {
-    return bio ? (bio->bi_iter.bi_sector + (bio->bi_iter.bi_size >> SECTOR_SHIFT)) : 0;
-}
 static inline void bio_endio(struct bio *bio) {
     if (bio && bio->bi_end_io) bio->bi_end_io(bio);
 }

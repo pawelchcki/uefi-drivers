@@ -9,7 +9,9 @@
 #include "dde_linux_compat.h"
 #include "dde_host.h"
 #include "upstream_hdrs/uapi/linux/magic.h"
-#ifndef DDE_BTRFS_MODULE
+#ifdef DDE_BTRFS_MODULE
+typedef unsigned int xa_mark_t;
+#else
 #include <linux/xarray.h>
 #include <linux/radix-tree.h>
 #endif
@@ -109,6 +111,15 @@ typedef u32 unicode_t;
 #endif
 #ifndef ENOTBLK
 #define ENOTBLK 15
+#endif
+#ifndef XATTR_SIZE_MAX
+#define XATTR_SIZE_MAX 65536
+#endif
+#ifndef XATTR_NAME_MAX
+#define XATTR_NAME_MAX 255
+#endif
+#ifndef XATTR_LIST_MAX
+#define XATTR_LIST_MAX 65536
 #endif
 #ifndef MODULE_ALIAS
 #define MODULE_ALIAS(x)
@@ -1588,6 +1599,7 @@ static inline int block_is_partially_uptodate(struct folio *f, size_t from, size
 }
 static inline bool noop_dirty_folio(struct address_space *m, struct folio *f) { (void)m; (void)f; return false; }
 
+#ifdef DDE_BTRFS_MODULE
 struct dde_xa_item {
     unsigned long index;
     void *entry;
@@ -1601,6 +1613,7 @@ struct xarray {
     size_t count;
     size_t cap;
 };
+#endif
 
 struct address_space {
     struct inode *host;
@@ -1651,7 +1664,6 @@ struct file_operations {
     loff_t (*remap_file_range)(struct file *, loff_t, struct file *, loff_t, loff_t, unsigned int);
     ssize_t (*splice_read)(struct file *, loff_t *, struct pipe_inode_info *, size_t, unsigned int);
     ssize_t (*splice_write)(struct pipe_inode_info *, struct file *, loff_t *, size_t, unsigned int);
-    loff_t (*remap_file_range)(struct file *, loff_t, struct file *, loff_t, loff_t, unsigned int);
     int (*uring_cmd)(void *, unsigned int);
 };
 
@@ -1870,9 +1882,6 @@ static inline u64 sb_bdev_nr_blocks(struct super_block *sb) {
 }
 static inline bool sb_is_blkdev_sb(const struct super_block *sb) { (void)sb; return false; }
 static inline struct inode *file_inode(const struct file *f) { return f ? f->f_inode : NULL; }
-static inline struct block_device *file_bdev(struct file *file) {
-    return file ? (struct block_device *)file->private_data : NULL;
-}
 static inline struct dentry *file_dentry(const struct file *f) { return f ? f->f_path.dentry : NULL; }
 static inline loff_t vfs_setpos(struct file *file, loff_t offset, loff_t maxsize) {
     if (offset < 0 || offset > maxsize) return -EINVAL;

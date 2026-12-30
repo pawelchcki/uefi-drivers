@@ -249,15 +249,7 @@ static inline void be16_add_cpu(__be16 *var, u16 val) {
 static inline void be32_add_cpu(__be32 *var, u32 val) {
     *var = cpu_to_be32(be32_to_cpu(*var) + val);
 }
-static inline u64 get_unaligned_be64(const void *p) {
-    u64 v;
-    memcpy(&v, p, sizeof(v));
-    return be64_to_cpu((__be64)v);
-}
-static inline void put_unaligned_be64(u64 val, void *p) {
-    __be64 v = cpu_to_be64(val);
-    memcpy(p, &v, sizeof(v));
-}
+#include <linux/unaligned.h>
 static inline int cmp_int(int l, int r) { return (l > r) - (l < r); }
 #define check_shl_overflow(a, s, d) ({ \
     typeof(a) __a = (a); \

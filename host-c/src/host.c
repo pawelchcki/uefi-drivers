@@ -1128,6 +1128,9 @@ struct udrv_fs *udrv_fs_open_auto(EFI_BOOT_SERVICES *bs,
         return NULL;
     }
     for (size_t i = 0; i < num_devs; ++i) {
+        if (!devs[i].block_io) {
+            continue;
+        }
         fs->dev = devs[i];
         fs->mod.state.block_dev = &fs->dev;
         if (fs->mod.api.fs_mount(mount_flags | DDE_FS_MOUNT_RDONLY) == 0) {

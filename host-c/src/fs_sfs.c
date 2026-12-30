@@ -38,17 +38,46 @@ static int guid_eq(const EFI_GUID *a, const EFI_GUID *b)
     return a && b && memcmp(a, b, sizeof(EFI_GUID)) == 0;
 }
 
-static size_t ascii_to_ucs2(const char *src, CHAR16 *dst, size_t max_chars)
+static size_t utf8_to_ucs2(const char *src, CHAR16 *dst, size_t max_chars)
 {
-    size_t i = 0;
-    while (src[i] && i + 1u < max_chars) {
-        dst[i] = (CHAR16)(uint8_t)src[i];
-        i++;
+    size_t out = 0;
+    const uint8_t *p = (const uint8_t *)src;
+    while (p && *p && out + 1u < max_chars) {
+        uint32_t cp = 0;
+        if (p[0] < 0x80u) {
+            cp = p[0];
+            p += 1;
+        } else if ((p[0] & 0xE0u) == 0xC0u && (p[1] & 0xC0u) == 0x80u) {
+            cp = ((uint32_t)(p[0] & 0x1Fu) << 6) | (uint32_t)(p[1] & 0x3Fu);
+            p += 2;
+        } else if ((p[0] & 0xF0u) == 0xE0u && (p[1] & 0xC0u) == 0x80u && (p[2] & 0xC0u) == 0x80u) {
+            cp = ((uint32_t)(p[0] & 0x0Fu) << 12) | ((uint32_t)(p[1] & 0x3Fu) << 6) |
+                 (uint32_t)(p[2] & 0x3Fu);
+            p += 3;
+        } else {
+            cp = '?';
+            p += 1;
+        }
+        dst[out++] = (CHAR16)(cp <= 0xFFFFu ? cp : '?');
     }
     if (max_chars > 0) {
-        dst[i] = 0;
+        dst[out] = 0;
     }
-    return i;
+    return out;
+}
+
+static size_t utf8_ucs2_len(const char *src)
+{
+    size_t out = 0;
+    const uint8_t *p = (const uint8_t *)src;
+    while (p && *p) {
+        if (p[0] < 0x80u) p += 1;
+        else if ((p[0] & 0xE0u) == 0xC0u && (p[1] & 0xC0u) == 0x80u) p += 2;
+        else if ((p[0] & 0xF0u) == 0xE0u && (p[1] & 0xC0u) == 0x80u && (p[2] & 0xC0u) == 0x80u) p += 3;
+        else p += 1;
+        out++;
+    }
+    return out;
 }
 
 static int normalize_uefi_path(const char *base_dir, const CHAR16 *rel_u16,
@@ -84,14 +113,24 @@ static int normalize_uefi_path(const char *base_dir, const CHAR16 *rel_u16,
     }
 
     for (size_t i = 0; rel_u16[i] != 0; ++i) {
-        if (pos + 1u >= sizeof(combined)) return -1;
         CHAR16 ch = rel_u16[i];
         if (ch == (CHAR16)'\\') {
+            if (pos + 1u >= sizeof(combined)) return -1;
             combined[pos++] = '/';
         } else if (ch < 0x80u) {
+            if (pos + 1u >= sizeof(combined)) return -1;
             combined[pos++] = (char)ch;
+        } else if (ch < 0x800u) {
+            if (pos + 2u >= sizeof(combined)) return -1;
+            combined[pos++] = (char)(0xC0u | (ch >> 6));
+            combined[pos++] = (char)(0x80u | (ch & 0x3Fu));
+        } else if (ch >= 0xD800u && ch <= 0xDFFFu) {
+            return -1; /* Reject unpaired UTF-16 surrogates */
         } else {
-            return -1;
+            if (pos + 3u >= sizeof(combined)) return -1;
+            combined[pos++] = (char)(0xE0u | (ch >> 12));
+            combined[pos++] = (char)(0x80u | ((ch >> 6) & 0x3Fu));
+            combined[pos++] = (char)(0x80u | (ch & 0x3Fu));
         }
     }
     combined[pos] = '\0';
@@ -155,7 +194,7 @@ static const char *path_basename(const char *path)
 static EFI_STATUS fill_efi_file_info(const char *name, uint64_t size, uint32_t type,
                                      UINTN *buf_size, void *buf)
 {
-    size_t nlen = cstr_len(name);
+    size_t nlen = utf8_ucs2_len(name);
     UINTN needed = (UINTN)(offsetof(EFI_FILE_INFO, FileName) + (nlen + 1u) * sizeof(CHAR16));
     if (*buf_size < needed) {
         *buf_size = needed;
@@ -170,7 +209,7 @@ static EFI_STATUS fill_efi_file_info(const char *name, uint64_t size, uint32_t t
     info->FileSize = (type == DDE_FS_TYPE_DIR) ? 0ULL : size;
     info->PhysicalSize = info->FileSize;
     info->Attribute = EFI_FILE_READ_ONLY | ((type == DDE_FS_TYPE_DIR) ? EFI_FILE_DIRECTORY : 0ULL);
-    ascii_to_ucs2(name, info->FileName, nlen + 1u);
+    utf8_to_ucs2(name, info->FileName, nlen + 1u);
     *buf_size = needed;
     return EFI_SUCCESS;
 }
@@ -355,7 +394,7 @@ static EFI_STATUS EFIAPI sfs_file_get_info(EFI_FILE_PROTOCOL *This, const EFI_GU
     if (guid_eq(InfoType, &g_fs_info_guid)) {
         const char *label = udrv_fs_name(self->sfs->fs);
         if (!label) label = "linux";
-        size_t llen = cstr_len(label);
+        size_t llen = utf8_ucs2_len(label);
         UINTN needed = (UINTN)(offsetof(EFI_FILE_SYSTEM_INFO, VolumeLabel) +
                                (llen + 1u) * sizeof(CHAR16));
         if (*BufferSize < needed) {
@@ -372,7 +411,7 @@ static EFI_STATUS EFIAPI sfs_file_get_info(EFI_FILE_PROTOCOL *This, const EFI_GU
         fsi->VolumeSize = udrv_fs_byte_size(self->sfs->fs);
         fsi->FreeSpace = 0;
         fsi->BlockSize = udrv_fs_block_size(self->sfs->fs);
-        ascii_to_ucs2(label, fsi->VolumeLabel, llen + 1u);
+        utf8_to_ucs2(label, fsi->VolumeLabel, llen + 1u);
         *BufferSize = needed;
         return EFI_SUCCESS;
     }
