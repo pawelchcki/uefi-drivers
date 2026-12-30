@@ -74,6 +74,7 @@ struct udrv_module {
     struct dde_host_ops    ops;
     struct dde_driver_api  api;
     int                    active;
+    int                    probed;
 };
 
 struct udrv_net {
@@ -692,12 +693,17 @@ static int32_t try_probe_pci_device(struct udrv_module *mod, const struct udrv_p
     if (!mod || !pci || !mod->api.probe_pci) {
         return -22;
     }
+    if (mod->probed) {
+        return -16; /* -EBUSY: module already bound to an active device */
+    }
     reset_pci_alloc_state(&mod->state, mod->state.pci_io);
     mod->state.pci_io = pci->pci_io;
     struct dde_pci_desc desc;
     make_pci_desc(pci, &desc);
     int32_t rc = mod->api.probe_pci(&desc);
-    if (rc != 0) {
+    if (rc == 0) {
+        mod->probed = 1;
+    } else {
         reset_pci_alloc_state(&mod->state, pci->pci_io);
         mod->state.pci_io = NULL;
     }
