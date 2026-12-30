@@ -534,6 +534,14 @@ static void transition_ap_sta(bool add) {
 int32_t dde_mac80211_open(void) {
     if (!g_hw || !g_hw->ops) return -ENODEV;
     if (g_hw_started) return 0;
+    if (g_hw->vif_data_size > sizeof(g_vif.drv_priv) ||
+        g_hw->sta_data_size > sizeof(g_ap_sta.drv_priv) ||
+        g_hw->chanctx_data_size > sizeof(g_chanctx.drv_priv)) {
+        printk("mac80211: drv_priv overflow vif=%u sta=%u ctx=%u\n",
+               (unsigned)g_hw->vif_data_size, (unsigned)g_hw->sta_data_size,
+               (unsigned)g_hw->chanctx_data_size);
+        return -ENOMEM;
+    }
     if (g_hw->ops->start) {
         int rc = g_hw->ops->start(g_hw);
         if (rc != 0) return rc;

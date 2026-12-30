@@ -1362,7 +1362,7 @@ struct ieee80211_chanctx_conf {
     u8 rx_chains_static;
     u8 rx_chains_dynamic;
     bool radar_enabled;
-    u8 drv_priv[128] __aligned(8);
+    u8 drv_priv[1024] __aligned(8);
 };
 
 struct ieee80211_conf {
@@ -1540,7 +1540,7 @@ struct ieee80211_vif {
     struct ieee80211_vif_cfg cfg;
     struct ieee80211_bss_conf bss_conf;
     struct ieee80211_bss_conf __rcu *link_conf[IEEE80211_MLD_MAX_NUM_LINKS];
-    u8  drv_priv[512] __aligned(8);
+    u8  drv_priv[8192] __aligned(8);
 };
 
 static inline enum nl80211_iftype ieee80211_vif_type_p2p(const struct ieee80211_vif *vif) {
@@ -1629,7 +1629,7 @@ struct ieee80211_sta {
     struct ieee80211_link_sta deflink;
     struct ieee80211_link_sta __rcu *link[IEEE80211_MLD_MAX_NUM_LINKS];
     struct ieee80211_txq *txq[IEEE80211_NUM_TIDS + 1];
-    u8   drv_priv[512] __aligned(8);
+    u8   drv_priv[8192] __aligned(8);
 };
 
 #define link_sta_dereference_protected(sta, link_id) \
