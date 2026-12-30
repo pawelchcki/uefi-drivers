@@ -18,6 +18,7 @@ static struct ieee80211_chanctx_conf g_chanctx;
 static struct ieee80211_channel g_cur_chan_obj;
 static bool g_hw_started = false, g_sta_added = false, g_chanctx_added = false;
 static volatile bool g_hw_scan_done = false;
+static volatile bool g_hw_scan_aborted = false;
 
 static struct dde_wifi_bss g_scan_results[MAX_SCAN_BSS];
 static size_t g_scan_count = 0;
@@ -159,7 +160,8 @@ static void setup_chanctx(u8 channel) {
 }
 
 void ieee80211_scan_completed(struct ieee80211_hw *hw, struct cfg80211_scan_info *info) {
-    (void)hw; (void)info;
+    (void)hw;
+    g_hw_scan_aborted = info ? info->aborted : false;
     g_hw_scan_done = true;
 }
 
@@ -616,6 +618,7 @@ int32_t dde_mac80211_scan(struct dde_wifi_bss *out_bss, size_t max_bss) {
         memset(sreq.req.bssid, 0xff, ETH_ALEN);
         sreq.req.wiphy = g_hw->wiphy;
         g_hw_scan_done = false;
+        g_hw_scan_aborted = false;
         int rc = g_hw->ops->hw_scan(g_hw, &g_vif, &sreq);
         if (rc != 0) {
             printk("mac80211: hw_scan failed rc=%d\n", rc);
@@ -626,12 +629,21 @@ int32_t dde_mac80211_scan(struct dde_wifi_bss *out_bss, size_t max_bss) {
             dde_core_poll_once();
             udelay(500);
         }
-        if (!g_hw_scan_done && g_hw->ops->cancel_hw_scan) {
-            g_hw->ops->cancel_hw_scan(g_hw, &g_vif);
+        if (!g_hw_scan_done) {
+            if (g_hw->ops->cancel_hw_scan) {
+                g_hw->ops->cancel_hw_scan(g_hw, &g_vif);
+            }
+            printk("mac80211: hw_scan timed out bss=%u rx=%llu\n",
+                   (unsigned)g_scan_count, (unsigned long long)g_stat_rx_frames);
+            return -ETIMEDOUT;
         }
-        printk("mac80211: hw_scan done=%d bss=%u rx=%llu\n",
-               g_hw_scan_done ? 1 : 0, (unsigned)g_scan_count,
-               (unsigned long long)g_stat_rx_frames);
+        if (g_hw_scan_aborted) {
+            printk("mac80211: hw_scan aborted bss=%u rx=%llu\n",
+                   (unsigned)g_scan_count, (unsigned long long)g_stat_rx_frames);
+            return -EIO;
+        }
+        printk("mac80211: hw_scan done=1 bss=%u rx=%llu\n",
+               (unsigned)g_scan_count, (unsigned long long)g_stat_rx_frames);
     } else {
         for (size_t c = 0; c < ARRAY_SIZE(scan_channels); c++) {
             tune_channel(scan_channels[c]);
