@@ -1,3 +1,6 @@
+#ifdef DDE_BTRFS_MODULE
+#include <dde_vfs.h>
+#else
 #ifndef _DDE_LINUX_XARRAY_H
 #define _DDE_LINUX_XARRAY_H
 #include "dde_linux_compat.h"
@@ -185,4 +188,5 @@ static inline void *__dde_xas_next_marked(struct xa_state *xas, unsigned long ma
     for ((entry) = __dde_xas_next_marked((xas), (max), (filter)); \
          (entry); \
          (entry) = __dde_xas_next_marked((xas), (max), (filter)))
+#endif
 #endif

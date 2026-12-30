@@ -35,9 +35,16 @@
   "upstream_fs_linux_headers": [
     "include/linux/zlib.h",
     "include/linux/zconf.h",
-    "include/linux/zutil.h"
+    "include/linux/zutil.h",
+    "include/linux/lzo.h",
+    "include/linux/zstd.h",
+    "include/linux/zstd_errors.h",
+    "include/linux/zstd_lib.h",
+    "include/linux/xxhash.h"
   ],
   "upstream_fs_uapi_headers": [
+    "include/uapi/linux/btrfs.h",
+    "include/uapi/linux/btrfs_tree.h",
     "include/uapi/linux/exfat.h",
     "include/uapi/linux/ext4.h",
     "include/uapi/linux/magic.h",
@@ -1487,6 +1494,78 @@
         "fs/xfs/xfs_mount.c",
         "fs/xfs/xfs_super.c",
         "fs/xfs/xfs_symlink.c"
+      ]
+    },
+    {
+      "name": "btrfs",
+      "category": "filesystem",
+      "is_wifi": false,
+      "is_fs": true,
+      "description": "Linux Btrfs filesystem driver (read-only, with zlib/lzo/zstd)",
+      "pci_ids": "fs:btrfs",
+      "license": "GPL-2.0",
+      "include_dirs": [
+        "fs/btrfs",
+        "lib/zlib_inflate",
+        "lib/lzo",
+        "lib/zstd",
+        "lib/zstd/common",
+        "lib/zstd/decompress"
+      ],
+      "extra_cflags": [
+        "-DCONFIG_PRINTK=1",
+        "-DDDE_BTRFS_MODULE=1",
+        "-Wno-incompatible-pointer-types"
+      ],
+      "stubs": [
+        "src/dde_btrfs_glue.c"
+      ],
+      "linux_sources": [
+        "lib/xxhash.c",
+        "lib/zlib_inflate/inffast.c",
+        "lib/zlib_inflate/inflate.c",
+        "lib/zlib_inflate/inftrees.c",
+        "lib/zlib_inflate/infutil.c",
+        "lib/lzo/lzo1x_decompress_safe.c",
+        "lib/zstd/zstd_common_module.c",
+        "lib/zstd/zstd_decompress_module.c",
+        "lib/zstd/common/debug.c",
+        "lib/zstd/common/entropy_common.c",
+        "lib/zstd/common/error_private.c",
+        "lib/zstd/common/fse_decompress.c",
+        "lib/zstd/common/zstd_common.c",
+        "lib/zstd/decompress/huf_decompress.c",
+        "lib/zstd/decompress/zstd_ddict.c",
+        "lib/zstd/decompress/zstd_decompress.c",
+        "lib/zstd/decompress/zstd_decompress_block.c",
+        "fs/btrfs/accessors.c",
+        "fs/btrfs/bio.c",
+        "fs/btrfs/compression.c",
+        "fs/btrfs/ctree.c",
+        "fs/btrfs/dir-item.c",
+        "fs/btrfs/disk-io.c",
+        "fs/btrfs/extent_io.c",
+        "fs/btrfs/extent-io-tree.c",
+        "fs/btrfs/extent_map.c",
+        "fs/btrfs/file.c",
+        "fs/btrfs/file-item.c",
+        "fs/btrfs/fs.c",
+        "fs/btrfs/inode.c",
+        "fs/btrfs/inode-item.c",
+        "fs/btrfs/locking.c",
+        "fs/btrfs/lzo.c",
+        "fs/btrfs/messages.c",
+        "fs/btrfs/props.c",
+        "fs/btrfs/raid-stripe-tree.c",
+        "fs/btrfs/root-tree.c",
+        "fs/btrfs/subpage.c",
+        "fs/btrfs/super.c",
+        "fs/btrfs/tree-checker.c",
+        "fs/btrfs/ulist.c",
+        "fs/btrfs/volumes.c",
+        "fs/btrfs/xattr.c",
+        "fs/btrfs/zlib.c",
+        "fs/btrfs/zstd.c"
       ]
     }
   ]

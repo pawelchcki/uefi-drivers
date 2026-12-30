@@ -1293,6 +1293,7 @@ struct page {
     unsigned long index;
     atomic_t _refcount;
     struct page_pool *pp;
+    struct list_head lru;
 };
 struct page_frag {
     struct page *page;

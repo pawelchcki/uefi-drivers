@@ -1,3 +1,6 @@
+#ifdef DDE_BTRFS_MODULE
+#include <dde_vfs.h>
+#else
 #ifndef _DDE_LINUX_RADIX_TREE_H
 #define _DDE_LINUX_RADIX_TREE_H
 #include "dde_linux_compat.h"
@@ -164,4 +167,5 @@ static inline unsigned int radix_tree_gang_lookup_tag(const struct radix_tree_ro
     }
     return found;
 }
+#endif
 #endif

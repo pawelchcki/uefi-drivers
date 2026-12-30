@@ -1,3 +1,6 @@
+#ifdef DDE_BTRFS_MODULE
+#include <dde_vfs.h>
+#else
 #ifndef _DDE_LINUX_SEMAPHORE_H
 #define _DDE_LINUX_SEMAPHORE_H
 #include "dde_linux_compat.h"
@@ -37,4 +40,5 @@ static inline int down_trylock(struct semaphore *sem) {
 static inline void up(struct semaphore *sem) {
     if (sem) sem->count++;
 }
+#endif
 #endif

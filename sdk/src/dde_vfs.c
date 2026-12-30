@@ -426,21 +426,24 @@ int submit_bh(blk_opf_t opf, struct buffer_head *bh) {
 /* ---- Synchronous BIO execution ---- */
 struct bio *bio_alloc_bioset(struct block_device *bdev, unsigned short nr_vecs,
                              blk_opf_t opf, gfp_t gfp_mask, struct bio_set *bs) {
-    (void)bs;
-    size_t sz = sizeof(struct bio) + (size_t)nr_vecs * sizeof(struct bio_vec);
-    struct bio *bio = (struct bio *)kzalloc(sz, gfp_mask);
-    if (!bio) return NULL;
+    size_t pad = bs ? bs->front_pad : 0;
+    size_t sz = pad + sizeof(struct bio) + (size_t)nr_vecs * sizeof(struct bio_vec);
+    u8 *raw = (u8 *)kzalloc(sz, gfp_mask);
+    if (!raw) return NULL;
+    struct bio *bio = (struct bio *)(raw + pad);
     bio->bi_bdev = bdev;
     bio->bi_opf = opf;
     bio->bi_max_vecs = nr_vecs;
     bio->bi_io_vec = bio->bi_inline_vecs;
+    bio->bi_pool = bs;
     atomic_set(&bio->__bi_cnt, 1);
     return bio;
 }
 
 void bio_put(struct bio *bio) {
     if (bio && atomic_dec_and_test(&bio->__bi_cnt)) {
-        kfree(bio);
+        size_t pad = bio->bi_pool ? bio->bi_pool->front_pad : 0;
+        kfree((u8 *)bio - pad);
     }
 }
 
@@ -460,10 +463,9 @@ bool bio_add_folio(struct bio *bio, struct folio *folio, size_t len, size_t off)
 
 struct bio *bio_alloc_clone(struct block_device *bdev, struct bio *bio_src,
                             gfp_t gfp, struct bio_set *bs) {
-    (void)bs;
     if (!bio_src) return NULL;
     struct bio *bio = bio_alloc_bioset(bdev ? bdev : bio_src->bi_bdev,
-                                       bio_src->bi_vcnt, bio_src->bi_opf, gfp, NULL);
+                                       bio_src->bi_vcnt, bio_src->bi_opf, gfp, bs);
     if (!bio) return NULL;
     bio->bi_iter = bio_src->bi_iter;
     bio->bi_vcnt = bio_src->bi_vcnt;
@@ -1568,6 +1570,7 @@ int32_t dde_vfs_mount(uint32_t flags) {
     if (!g_fs_type) return -ENODEV;
     if (g_sb) dde_vfs_unmount();
 
+    folio_cache_clear();
     bh_cache_clear();
     struct fs_context fc;
     memset(&fc, 0, sizeof(fc));
@@ -1582,6 +1585,10 @@ int32_t dde_vfs_mount(uint32_t flags) {
         rc = g_fs_type->init_fs_context(&fc);
         if (rc == 0 && fc.ops && fc.ops->get_tree) {
             rc = fc.ops->get_tree(&fc);
+        }
+        if (rc == 0 && !g_sb && fc.root && fc.root->d_sb) {
+            g_sb = fc.root->d_sb;
+            if (!g_sb->s_root) g_sb->s_root = dget(fc.root);
         }
         if (fc.ops && fc.ops->free) fc.ops->free(&fc);
     } else if (g_fs_type->mount) {
