@@ -152,7 +152,17 @@ static void log_dma_hex(struct udrv_host_state *st, const char *prefix,
 
 static void *alloc_dma_pages_raw(struct udrv_host_state *st, size_t pages)
 {
-    if (!st || !st->bs || pages == 0) {
+    if (!st || !st->bs || pages == 0 || pages > SIZE_MAX / 4096u) {
+        return NULL;
+    }
+    size_t slot = UDRV_MAX_DMA_MAPS;
+    for (size_t i = 0; i < UDRV_MAX_DMA_MAPS; ++i) {
+        if (!st->dma_maps[i].used) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == UDRV_MAX_DMA_MAPS) {
         return NULL;
     }
     void *ptr = NULL;
@@ -167,11 +177,12 @@ static void *alloc_dma_pages_raw(struct udrv_host_state *st, size_t pages)
             (UINTN)pages, &ptr, 0ULL);
         if (!EFI_ERROR(arc) && ptr) {
             via_pci = 1;
-            UINTN nbytes = (UINTN)(pages * 4096u);
+            UINTN req_bytes = (UINTN)(pages * 4096u);
+            UINTN nbytes = req_bytes;
             EFI_STATUS mrc = st->pci_io->Map(
                 st->pci_io, EfiPciIoOperationBusMasterCommonBuffer,
                 ptr, &nbytes, &dev_addr, &mapping);
-            if (!EFI_ERROR(mrc)) {
+            if (!EFI_ERROR(mrc) && nbytes >= req_bytes) {
                 mapped = 1;
                 if (!st->dma_logged) {
                     st->dma_logged = 1;
@@ -179,11 +190,17 @@ static void *alloc_dma_pages_raw(struct udrv_host_state *st, size_t pages)
                                 (uint64_t)(uintptr_t)ptr, (uint64_t)dev_addr,
                                 (uint64_t)pages);
                 }
-            } else if (!st->dma_logged) {
-                st->dma_logged = 1;
-                log_dma_hex(st, "host: pci dma map err",
-                            (uint64_t)mrc, (uint64_t)(uintptr_t)ptr,
-                            (uint64_t)pages);
+            } else {
+                if (!EFI_ERROR(mrc) && mapping && st->pci_io->Unmap) {
+                    (void)st->pci_io->Unmap(st->pci_io, mapping);
+                    mapping = NULL;
+                }
+                if (!st->dma_logged) {
+                    st->dma_logged = 1;
+                    log_dma_hex(st, "host: pci dma map err",
+                                (uint64_t)mrc, (uint64_t)(uintptr_t)ptr,
+                                (uint64_t)pages);
+                }
             }
         }
     }
@@ -204,18 +221,13 @@ static void *alloc_dma_pages_raw(struct udrv_host_state *st, size_t pages)
         dev_addr = (EFI_PHYSICAL_ADDRESS)(uintptr_t)ptr;
     }
 
-    for (size_t i = 0; i < UDRV_MAX_DMA_MAPS; ++i) {
-        if (!st->dma_maps[i].used) {
-            st->dma_maps[i].host = ptr;
-            st->dma_maps[i].dev = dev_addr;
-            st->dma_maps[i].pages = pages;
-            st->dma_maps[i].mapping = mapping;
-            st->dma_maps[i].used = 1;
-            st->dma_maps[i].via_pci = via_pci;
-            st->dma_maps[i].mapped = mapped;
-            break;
-        }
-    }
+    st->dma_maps[slot].host = ptr;
+    st->dma_maps[slot].dev = dev_addr;
+    st->dma_maps[slot].pages = pages;
+    st->dma_maps[slot].mapping = mapping;
+    st->dma_maps[slot].used = 1;
+    st->dma_maps[slot].via_pci = via_pci;
+    st->dma_maps[slot].mapped = mapped;
 
     memset(ptr, 0, pages * 4096u);
     return ptr;

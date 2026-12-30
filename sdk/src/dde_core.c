@@ -1594,6 +1594,7 @@ static void poll_irqs_and_tasklets(void) {
 }
 
 static int32_t dde_poll_impl(void) {
+    static bool g_in_napi_poll = false;
     unsigned long now = dde_jiffies();
     for (int i = 0; i < g_num_timers; i++) {
         struct timer_list *t = g_timers[i];
@@ -1604,9 +1605,13 @@ static int32_t dde_poll_impl(void) {
     }
     flush_scheduled_work();
     poll_irqs_and_tasklets();
-    for (int i = 0; i < g_num_napis; i++) {
-        struct napi_struct *n = g_napis[i];
-        if (n && n->enabled && n->poll) n->poll(n, n->weight);
+    if (!g_in_napi_poll) {
+        g_in_napi_poll = true;
+        for (int i = 0; i < g_num_napis; i++) {
+            struct napi_struct *n = g_napis[i];
+            if (n && n->enabled && n->poll) n->poll(n, n->weight);
+        }
+        g_in_napi_poll = false;
     }
     if (!g_current_kthread) {
         for (int i = 0; i < g_num_kthreads; i++) {

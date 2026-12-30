@@ -2,6 +2,8 @@
 #include "dde_wpa2.h"
 
 /* Compact mac80211 STA MLME + WPA2-PSK 4-Way Handshake + AES-CCMP bridge */
+_Static_assert(sizeof(struct ieee80211_tx_info) <= sizeof(((struct sk_buff *)0)->cb),
+               "ieee80211_tx_info exceeds sk_buff::cb");
 #define MAX_SCAN_BSS 16
 
 enum sta_state {
@@ -94,7 +96,6 @@ static void tx_80211_raw_key(const u8 *frame, size_t len,
     struct ieee80211_tx_control ctrl = { .sta = sta };
     g_hw->ops->tx(g_hw, &ctrl, skb);
     g_stat_tx_frames++;
-    dde_core_poll_once();
 }
 
 static void tx_80211_raw(const u8 *frame, size_t len, struct ieee80211_sta *sta) {

@@ -64,6 +64,13 @@ static void sim80211_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *ct
 static int sim80211_start(struct ieee80211_hw *hw) {
     struct sim80211_priv *priv = (struct sim80211_priv *)hw->priv;
     priv->started = true;
+    /* QEMU's e1000 holds RX frames for ~500 ms during emulated PHY autoneg
+     * after ndo_open(); let the virtual air link settle before channel 1 scan. */
+    unsigned long until = dde_jiffies() + 600;
+    while (time_before(dde_jiffies(), until)) {
+        dde_core_poll_once();
+        udelay(1000);
+    }
     return 0;
 }
 

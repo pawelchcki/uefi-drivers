@@ -3534,7 +3534,7 @@ struct sk_buff {
     bool               no_fcs;
     ktime_t            tstamp;
     atomic_t           users;
-    char               cb[48] __aligned(8);
+    char               cb[64] __aligned(8);
     struct skb_shared_info shinfo;
 };
 
