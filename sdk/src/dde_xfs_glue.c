@@ -244,13 +244,99 @@ const struct xfs_btree_ops xfs_rmapbt_ops = { .name = "rmap" };
 const struct xfs_btree_ops xfs_refcountbt_ops = { .name = "refcount" };
 
 /* ==========================================================================
- * 3. Log / transaction / AIL / defer stubs (read-only no-ops)
+ * 3. Log / transaction / AIL / defer helpers (read-only clean-log check)
  * ========================================================================== */
+
+static int dde_xfs_verify_log_clean(struct xfs_mount *mp,
+                                    struct xfs_buftarg *log_target,
+                                    xfs_daddr_t blk_offset, int num_bblks) {
+    if (!mp || !log_target || log_target != mp->m_ddev_targp || num_bblks <= 0) {
+        return -EROFS;
+    }
+    const int chunk_bblks = 128; /* 64 KiB */
+    u8 *buf = kmalloc((size_t)chunk_bblks * BBSIZE, GFP_KERNEL);
+    if (!buf) {
+        return -ENOMEM;
+    }
+
+    bool all_zero = true;
+    bool found_hdr = false;
+    u32 best_cycle = 0;
+    int best_blk = 0;
+    xfs_lsn_t best_lsn = 0;
+    xfs_lsn_t best_tail_lsn = 0;
+    u32 best_num_ops = 0;
+    u32 best_hdr_bblks = 1;
+
+    for (int off = 0; off < num_bblks; off += chunk_bblks) {
+        int n = num_bblks - off;
+        if (n > chunk_bblks) n = chunk_bblks;
+        u64 byte_off = (u64)(blk_offset + off) << BBSHIFT;
+        if (dde_host_block_read(byte_off, buf, (size_t)n * BBSIZE) != 0) {
+            kfree(buf);
+            return -EIO;
+        }
+        for (int i = 0; i < n; i++) {
+            const u8 *sec = buf + (size_t)i * BBSIZE;
+            if (all_zero) {
+                for (size_t j = 0; j < BBSIZE; j += 8) {
+                    u64 w;
+                    memcpy(&w, sec + j, sizeof(w));
+                    if (w != 0) { all_zero = false; break; }
+                }
+            }
+            const xlog_rec_header_t *hdr = (const xlog_rec_header_t *)sec;
+            if (be32_to_cpu(hdr->h_magicno) == XLOG_HEADER_MAGIC_NUM) {
+                u32 cycle = be32_to_cpu(hdr->h_cycle);
+                int blk = off + i;
+                if (!found_hdr || cycle > best_cycle ||
+                    (cycle == best_cycle && blk > best_blk)) {
+                    found_hdr = true;
+                    best_cycle = cycle;
+                    best_blk = blk;
+                    best_lsn = be64_to_cpu(hdr->h_lsn);
+                    best_tail_lsn = be64_to_cpu(hdr->h_tail_lsn);
+                    best_num_ops = be32_to_cpu(hdr->h_num_logops);
+                    u32 h_len = be32_to_cpu(hdr->h_len);
+                    u32 h_ver = be32_to_cpu(hdr->h_version);
+                    if (h_ver == XLOG_VERSION_2 && h_len > XLOG_HEADER_CYCLE_SIZE) {
+                        best_hdr_bblks = (h_len + XLOG_HEADER_CYCLE_SIZE - 1u) /
+                                         XLOG_HEADER_CYCLE_SIZE;
+                    } else {
+                        best_hdr_bblks = 1u;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!found_hdr) {
+        kfree(buf);
+        return all_zero ? 0 : -EROFS;
+    }
+
+    /* A clean unmounted XFS log ends with a single-op unmount transaction whose
+     * tail LSN equals its own LSN. Any other head record requires log replay.
+     */
+    if (best_tail_lsn != best_lsn || best_num_ops != 1u) {
+        kfree(buf);
+        return -EROFS;
+    }
+
+    int op_blk = (best_blk + (int)best_hdr_bblks) % num_bblks;
+    if (dde_host_block_read((u64)(blk_offset + op_blk) << BBSHIFT, buf, BBSIZE) != 0) {
+        kfree(buf);
+        return -EIO;
+    }
+    const struct xlog_op_header *op = (const struct xlog_op_header *)buf;
+    bool is_unmount = (op->oh_flags & XLOG_UNMOUNT_TRANS) != 0;
+    kfree(buf);
+    return is_unmount ? 0 : -EROFS;
+}
 
 int xfs_log_mount(struct xfs_mount *mp, struct xfs_buftarg *log_target,
                   xfs_daddr_t blk_offset, int num_bblks) {
-    (void)mp; (void)log_target; (void)blk_offset; (void)num_bblks;
-    return 0;
+    return dde_xfs_verify_log_clean(mp, log_target, blk_offset, num_bblks);
 }
 int xfs_log_mount_finish(struct xfs_mount *mp) { (void)mp; return 0; }
 void xfs_log_mount_cancel(struct xfs_mount *mp) { (void)mp; }

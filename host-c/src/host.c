@@ -98,7 +98,7 @@ struct udrv_fs {
 
 extern int32_t udrv_sfs_install_internal(EFI_BOOT_SERVICES *bs, struct udrv_fs *fs,
                                          EFI_HANDLE *inout_handle, void **out_instance);
-extern void    udrv_sfs_uninstall_internal(void *instance);
+extern int32_t udrv_sfs_uninstall_internal(void *instance);
 
 static const EFI_GUID g_host_snp_guid = EFI_SIMPLE_NETWORK_PROTOCOL_GUID;
 
@@ -1210,21 +1210,29 @@ int32_t udrv_fs_install_sfs(struct udrv_fs *fs, EFI_HANDLE *inout_handle)
     return udrv_sfs_install_internal(fs->mod.state.bs, fs, inout_handle, &fs->sfs_instance);
 }
 
-void udrv_fs_uninstall_sfs(struct udrv_fs *fs)
+int32_t udrv_fs_uninstall_sfs(struct udrv_fs *fs)
 {
     if (!fs || !fs->sfs_instance) {
-        return;
+        return 0;
     }
-    udrv_sfs_uninstall_internal(fs->sfs_instance);
+    int32_t rc = udrv_sfs_uninstall_internal(fs->sfs_instance);
+    if (rc != 0) {
+        return rc;
+    }
     fs->sfs_instance = NULL;
+    return 0;
 }
 
-void udrv_fs_close(struct udrv_fs *fs)
+int32_t udrv_fs_close(struct udrv_fs *fs)
 {
     if (!fs) {
-        return;
+        return 0;
     }
-    udrv_fs_uninstall_sfs(fs);
+    int32_t rc = udrv_fs_uninstall_sfs(fs);
+    if (rc != 0) {
+        /* Keep mounted filesystem & SFS instance alive while protocol is busy. */
+        return rc;
+    }
     if (fs->mounted) {
         fs->mounted = 0;
         if (fs->mod.api.fs_unmount) {
@@ -1236,4 +1244,5 @@ void udrv_fs_close(struct udrv_fs *fs)
     if (bs) {
         bs->FreePool(fs);
     }
+    return 0;
 }

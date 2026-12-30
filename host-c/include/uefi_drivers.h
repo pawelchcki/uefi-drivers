@@ -139,8 +139,8 @@ int64_t  udrv_fs_read(struct udrv_fs *fs, const char *path,
 int32_t  udrv_fs_readlink(struct udrv_fs *fs, const char *path,
                           char *out_buf, size_t buf_cap);
 int32_t  udrv_fs_install_sfs(struct udrv_fs *fs, EFI_HANDLE *inout_handle);
-void     udrv_fs_uninstall_sfs(struct udrv_fs *fs);
-void     udrv_fs_close(struct udrv_fs *fs);
+int32_t  udrv_fs_uninstall_sfs(struct udrv_fs *fs);
+int32_t  udrv_fs_close(struct udrv_fs *fs);
 
 /* Internal PCI helpers (used by host.c) */
 uint32_t udrv_pci_read_cfg(EFI_PCI_IO_PROTOCOL *pci, uint32_t offset, uint32_t width);

@@ -945,7 +945,11 @@ int btrfs_uring_cmd(struct io_uring_cmd *cmd, unsigned int issue_flags) {
 }
 bool btrfs_qgroup_enabled(const struct btrfs_fs_info *fs_info) { (void)fs_info; return false; }
 int btrfs_read_qgroup_config(struct btrfs_fs_info *fs_info) { (void)fs_info; return 0; }
-int btrfs_recover_log_trees(struct btrfs_root *tree_root) { (void)tree_root; return 0; }
+int btrfs_recover_log_trees(struct btrfs_root *tree_root) {
+    (void)tree_root;
+    /* Read-only UEFI driver cannot replay uncommitted btrfs log trees. */
+    return -EROFS;
+}
 bool btrfs_dev_replace_is_ongoing(struct btrfs_dev_replace *dev_replace) { (void)dev_replace; return false; }
 int btrfs_should_cancel_balance(const struct btrfs_fs_info *fs_info) { (void)fs_info; return 0; }
 bool btrfs_should_end_transaction(struct btrfs_trans_handle *trans) { (void)trans; return false; }

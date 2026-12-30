@@ -136,7 +136,7 @@ fn run_demo() -> Result<(), &'static str> {
 
     let sfs_handle = fs.install_sfs(None).map_err(|_| "install_sfs failed")?;
     let sfs_res = verify_via_sfs(sfs_handle, pst.size);
-    fs.uninstall_sfs();
+    fs.uninstall_sfs().map_err(|_| "uninstall_sfs failed")?;
     let sfs_hex = sfs_res?;
 
     log_line(&format!(
@@ -144,7 +144,7 @@ fn run_demo() -> Result<(), &'static str> {
         pst.size
     ));
 
-    fs.close();
+    fs.close().map_err(|_| "fs.close failed")?;
     Ok(())
 }
 

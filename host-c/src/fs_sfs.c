@@ -321,7 +321,25 @@ static EFI_STATUS EFIAPI sfs_file_read(EFI_FILE_PROTOCOL *This, UINTN *BufferSiz
             *BufferSize = 0;
             return EFI_SUCCESS;
         }
-        EFI_STATUS rc = fill_efi_file_info(ent.name, ent.size, ent.type, BufferSize, Buffer);
+        uint64_t fsize = ent.size;
+        uint32_t ftype = ent.type;
+        if (ftype == DDE_FS_TYPE_LNK) {
+            char child_path[UDRV_SFS_MAX_PATH];
+            size_t plen = cstr_len(self->path);
+            size_t nlen = cstr_len(ent.name);
+            int need_slash = (plen == 0 || self->path[plen - 1u] != '/') ? 1 : 0;
+            if (plen + (size_t)need_slash + nlen < sizeof(child_path)) {
+                memcpy(child_path, self->path, plen);
+                if (need_slash) child_path[plen] = '/';
+                memcpy(child_path + plen + (size_t)need_slash, ent.name, nlen + 1u);
+                struct dde_fs_stat target_st;
+                if (udrv_fs_stat(self->sfs->fs, child_path, &target_st) == 0) {
+                    fsize = target_st.size;
+                    ftype = target_st.type;
+                }
+            }
+        }
+        EFI_STATUS rc = fill_efi_file_info(ent.name, fsize, ftype, BufferSize, Buffer);
         if (!EFI_ERROR(rc)) {
             self->dir_idx++;
         }
@@ -481,16 +499,20 @@ int32_t udrv_sfs_install_internal(EFI_BOOT_SERVICES *bs, struct udrv_fs *fs,
     return 0;
 }
 
-void udrv_sfs_uninstall_internal(void *instance)
+int32_t udrv_sfs_uninstall_internal(void *instance)
 {
     struct udrv_sfs_instance *inst = (struct udrv_sfs_instance *)instance;
     if (!inst) {
-        return;
+        return 0;
     }
     if (inst->bs && inst->bs->UninstallProtocolInterface && inst->handle) {
-        (void)inst->bs->UninstallProtocolInterface(inst->handle, &g_sfs_guid, &inst->proto);
+        EFI_STATUS rc = inst->bs->UninstallProtocolInterface(inst->handle, &g_sfs_guid, &inst->proto);
+        if (EFI_ERROR(rc)) {
+            return -16; /* -EBUSY: keep protocol instance live while in use */
+        }
     }
     if (inst->bs) {
         inst->bs->FreePool(inst);
     }
+    return 0;
 }

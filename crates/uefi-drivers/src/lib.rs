@@ -355,8 +355,8 @@ unsafe extern "C" {
         buf_cap: usize,
     ) -> i32;
     fn udrv_fs_install_sfs(fs: *mut UdrvFs, inout_handle: *mut *mut c_void) -> i32;
-    fn udrv_fs_uninstall_sfs(fs: *mut UdrvFs);
-    fn udrv_fs_close(fs: *mut UdrvFs);
+    fn udrv_fs_uninstall_sfs(fs: *mut UdrvFs) -> i32;
+    fn udrv_fs_close(fs: *mut UdrvFs) -> i32;
 }
 
 fn boot_services_ptr() -> *mut c_void {
@@ -886,23 +886,35 @@ impl DdeFs {
         unsafe { Handle::from_ptr(h) }.ok_or(-5)
     }
 
-    pub fn uninstall_sfs(&mut self) {
-        if !self.raw.is_null() {
-            unsafe { udrv_fs_uninstall_sfs(self.raw) };
+    pub fn uninstall_sfs(&mut self) -> Result<(), i32> {
+        if self.raw.is_null() {
+            return Ok(());
         }
+        let rc = unsafe { udrv_fs_uninstall_sfs(self.raw) };
+        if rc == 0 { Ok(()) } else { Err(rc) }
     }
 
-    pub fn close(&mut self) {
-        if !self.raw.is_null() {
-            unsafe { udrv_fs_close(self.raw) };
-            self.raw = ptr::null_mut();
+    pub fn close(&mut self) -> Result<(), i32> {
+        if self.raw.is_null() {
+            return Ok(());
         }
+        let rc = unsafe { udrv_fs_close(self.raw) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        self.raw = ptr::null_mut();
+        Ok(())
     }
 }
 
 impl Drop for DdeFs {
     fn drop(&mut self) {
-        self.close();
+        if self.close().is_err() {
+            // Keep callback box alive if UEFI still holds an active SFS handle.
+            if let Some(cb) = self._cb.take() {
+                core::mem::forget(cb);
+            }
+        }
     }
 }
 
