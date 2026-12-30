@@ -280,7 +280,7 @@ def main() -> int:
     ap.add_argument("--cc", default=os.environ.get("CC", "gcc"), help="C compiler (gcc or clang)")
     ap.add_argument("--readelf", default=os.environ.get("READELF", "readelf"), help="readelf binary")
     ap.add_argument("--driver", action="append", default=[], help="Driver name(s) to build (repeatable or comma-separated)")
-    ap.add_argument("--category", choices=["wifi", "ethernet"], help="Build all drivers in a category")
+    ap.add_argument("--category", choices=["wifi", "ethernet", "filesystem"], help="Build all drivers in a category")
     ap.add_argument("--all", action="store_true", help="Build all drivers in manifest")
     ap.add_argument("--jobs", "-j", type=int, default=os.cpu_count() or 4, help="Parallel build jobs")
     ap.add_argument("--report", type=pathlib.Path, help="Write Markdown compatibility matrix report to path")

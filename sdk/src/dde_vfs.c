@@ -795,7 +795,7 @@ static struct dentry *alloc_dentry(struct super_block *sb, struct dentry *parent
     if (!d) return NULL;
     d->d_sb = sb;
     d->d_op = sb ? sb->s_d_op : NULL;
-    d->d_parent = parent ? parent : d;
+    d->d_parent = parent ? dget(parent) : d;
     atomic_set(&d->d_refcount, 1);
     INIT_LIST_HEAD(&d->d_subdirs);
     INIT_LIST_HEAD(&d->d_child);
@@ -806,7 +806,11 @@ static struct dentry *alloc_dentry(struct super_block *sb, struct dentry *parent
             d->d_name.name = d->d_iname;
         } else {
             char *copy = (char *)kmalloc(len + 1, GFP_KERNEL);
-            if (!copy) { kfree(d); return NULL; }
+            if (!copy) {
+                if (parent) dput(parent);
+                kfree(d);
+                return NULL;
+            }
             memcpy(copy, name, len);
             copy[len] = '\0';
             d->d_name.name = (const unsigned char *)copy;
@@ -855,14 +859,19 @@ struct dentry *dget(struct dentry *dentry) {
 }
 
 void dput(struct dentry *dentry) {
-    if (!dentry) return;
-    if (!atomic_dec_and_test(&dentry->d_refcount)) return;
-    if (dentry->d_op && dentry->d_op->d_release) dentry->d_op->d_release(dentry);
-    if (dentry->d_inode) iput(dentry->d_inode);
-    if (dentry->d_name.name && dentry->d_name.name != dentry->d_iname) {
-        kfree((void *)dentry->d_name.name);
+    while (dentry) {
+        if (!atomic_dec_and_test(&dentry->d_refcount)) return;
+        struct dentry *parent = (dentry->d_parent && dentry->d_parent != dentry)
+            ? dentry->d_parent : NULL;
+        dentry->d_parent = NULL;
+        if (dentry->d_op && dentry->d_op->d_release) dentry->d_op->d_release(dentry);
+        if (dentry->d_inode) iput(dentry->d_inode);
+        if (dentry->d_name.name && dentry->d_name.name != dentry->d_iname) {
+            kfree((void *)dentry->d_name.name);
+        }
+        kfree(dentry);
+        dentry = parent;
     }
-    kfree(dentry);
 }
 
 void d_drop(struct dentry *dentry) { (void)dentry; }
@@ -1641,6 +1650,7 @@ struct readdir_state {
     size_t skip;
     size_t seen;
     size_t written;
+    int err;
 };
 
 static bool dde_filldir(struct dir_context *ctx, const char *name, int namelen,
@@ -1659,14 +1669,16 @@ static bool dde_filldir(struct dir_context *ctx, const char *name, int namelen,
         return false;
     }
     struct dde_fs_dirent *ent = &st->out[st->written];
+    if ((size_t)namelen >= sizeof(ent->name)) {
+        st->err = -ENAMETOOLONG;
+        return false;
+    }
     memset(ent, 0, sizeof(*ent));
     ent->ino = ino;
     ent->type = dt_to_dde_type(d_type);
-    size_t cpy = (size_t)namelen;
-    if (cpy >= sizeof(ent->name)) cpy = sizeof(ent->name) - 1u;
-    memcpy(ent->name, name, cpy);
-    ent->name[cpy] = '\0';
-    ent->name_len = (uint16_t)cpy;
+    memcpy(ent->name, name, (size_t)namelen);
+    ent->name[namelen] = '\0';
+    ent->name_len = (uint16_t)namelen;
 
     /* Lookup child inode to populate exact file size (and type when DT_UNKNOWN). */
     struct inode *dir = d_inode(st->dir_dentry);
@@ -1729,7 +1741,9 @@ int32_t dde_vfs_readdir(const char *path, struct dde_fs_dirent *out_entries,
     int rc = dir->i_fop->iterate_shared(&filp, &st.ctx);
     if (dir->i_fop->release) (void)dir->i_fop->release(dir, &filp);
     dput(d);
-    return (rc < 0 && st.written == 0) ? rc : (int32_t)st.written;
+    if (st.written > 0) return (int32_t)st.written;
+    if (st.err != 0) return st.err;
+    return rc < 0 ? rc : 0;
 }
 
 int64_t dde_vfs_read(const char *path, uint64_t offset, void *buf, size_t len) {

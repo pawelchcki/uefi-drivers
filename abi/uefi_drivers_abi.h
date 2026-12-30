@@ -55,7 +55,7 @@ struct dde_fs_dirent {
     uint32_t type; /* DDE_FS_TYPE_* */
     uint16_t name_len;
     uint16_t reserved;
-    char     name[256];
+    char     name[768];
 };
 
 struct dde_wifi_bss {

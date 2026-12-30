@@ -31,7 +31,24 @@ typedef u32 tid_t;
 #define JBD2_MIN_JOURNAL_BLOCKS            1024u
 #define JBD2_DEFAULT_MAX_COMMIT_AGE        5u
 
+#define JBD2_MAGIC_NUMBER 0xc03b3998U
+#define JBD2_SUPERBLOCK_V1 3u
+#define JBD2_SUPERBLOCK_V2 4u
+
 struct journal_superblock_s {
+    __be32 h_magic;
+    __be32 h_blocktype;
+    __be32 h_sequence;
+    __be32 s_blocksize;
+    __be32 s_maxlen;
+    __be32 s_first;
+    __be32 s_sequence;
+    __be32 s_start;
+    __be32 s_errno;
+    __be32 s_feature_compat;
+    __be32 s_feature_incompat;
+    __be32 s_feature_ro_compat;
+    u8     s_uuid[16];
     __be32 s_nr_users;
 };
 
@@ -133,7 +150,34 @@ static inline int jbd2_journal_clear_err(journal_t *j) { if (j) j->j_errno = 0; 
 static inline void jbd2_journal_ack_err(journal_t *j) { (void)j; }
 static inline void jbd2_journal_abort(journal_t *j, int err) { if (j) { j->j_flags |= JBD2_ABORT; j->j_errno = err; } }
 static inline int jbd2_journal_destroy(journal_t *j) { kfree(j); return 0; }
-static inline int jbd2_journal_load(journal_t *j) { (void)j; return 0; }
+static inline int jbd2_journal_load(journal_t *j) {
+    if (!j || !j->j_private) return -EINVAL;
+    sector_t blk = 0;
+    if (j->j_bmap) {
+        int rc = j->j_bmap(j, &blk);
+        if (rc != 0) return rc;
+    } else if (j->j_blk_offset) {
+        blk = (sector_t)j->j_blk_offset;
+    } else {
+        return -EINVAL;
+    }
+    struct buffer_head *bh = sb_bread(j->j_private, blk);
+    if (!bh) return -EIO;
+    const struct journal_superblock_s *jsb = (const struct journal_superblock_s *)bh->b_data;
+    u32 magic = be32_to_cpu(jsb->h_magic);
+    u32 btype = be32_to_cpu(jsb->h_blocktype);
+    u32 start = be32_to_cpu(jsb->s_start);
+    brelse(bh);
+    if (magic != JBD2_MAGIC_NUMBER || (btype != JBD2_SUPERBLOCK_V1 && btype != JBD2_SUPERBLOCK_V2)) {
+        return -EINVAL;
+    }
+    if (start != 0u) {
+        /* Uncommitted journal transactions require write-capable recovery. */
+        return -EROFS;
+    }
+    j->j_flags |= JBD2_LOADED;
+    return 0;
+}
 static inline int jbd2_journal_wipe(journal_t *j, int write) { (void)j; (void)write; return 0; }
 static inline int jbd2_journal_flush(journal_t *j, unsigned int flags) { (void)j; (void)flags; return 0; }
 static inline void jbd2_journal_lock_updates(journal_t *j) { (void)j; }

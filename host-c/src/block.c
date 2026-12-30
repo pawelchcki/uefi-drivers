@@ -102,13 +102,24 @@ int32_t udrv_block_read(EFI_BOOT_SERVICES *bs, const struct udrv_block_dev *dev,
         chunk_bytes = bsz;
     }
     chunk_bytes = (chunk_bytes / bsz) * bsz;
-    size_t pages = (chunk_bytes + 4095u) / 4096u;
+    size_t extra_align = (align > 4096u) ? (size_t)align : 0u;
+    if (extra_align > SIZE_MAX - chunk_bytes - 4095u) {
+        return -12; /* -ENOMEM */
+    }
+    size_t pages = (chunk_bytes + extra_align + 4095u) / 4096u;
     EFI_PHYSICAL_ADDRESS tmp_addr = 0;
     if (EFI_ERROR(bs->AllocatePages(AllocateAnyPages, EfiBootServicesData,
                                     (UINTN)pages, &tmp_addr))) {
         return -12; /* -ENOMEM */
     }
-    uint8_t *tmp = (uint8_t *)(uintptr_t)tmp_addr;
+    uint64_t aligned_addr = (uint64_t)tmp_addr;
+    if (extra_align > 0u) {
+        uint64_t rem_a = aligned_addr % (uint64_t)align;
+        if (rem_a != 0ULL) {
+            aligned_addr += (uint64_t)align - rem_a;
+        }
+    }
+    uint8_t *tmp = (uint8_t *)(uintptr_t)aligned_addr;
 
     uint8_t *dst = (uint8_t *)buf;
     size_t rem = len;

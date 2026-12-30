@@ -152,7 +152,7 @@ pub struct DdeFsDirent {
     pub file_type: u32,
     pub name_len: u16,
     pub reserved: u16,
-    pub name: [u8; 256],
+    pub name: [u8; 768],
 }
 
 impl Default for DdeFsDirent {
@@ -163,7 +163,7 @@ impl Default for DdeFsDirent {
             file_type: 0,
             name_len: 0,
             reserved: 0,
-            name: [0; 256],
+            name: [0; 768],
         }
     }
 }

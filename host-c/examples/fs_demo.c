@@ -134,7 +134,7 @@ static const char *run_demo(EFI_HANDLE img, EFI_BOOT_SERVICES *bs)
     log_str("mounted_fs="); log_str(udrv_fs_name(fs));
     log_str(" dev_idx="); log_u64(matched); log_str("\n");
 
-    struct dde_fs_dirent ents[16];
+    static struct dde_fs_dirent ents[16];
     int32_t nents = udrv_fs_readdir(fs, "/", ents, 16u, 0u);
     if (nents < 2) {
         udrv_fs_close(fs);

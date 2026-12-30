@@ -1867,6 +1867,8 @@ static void dde_shutdown_impl(void) {
 __attribute__((visibility("default")))
 int32_t dde_module_entry(const struct dde_host_ops *ops, struct dde_driver_api *api) {
     if (!ops || !api || ops->abi_version != UEFI_DRIVERS_ABI_VERSION) return -EINVAL;
+    bool has_block_io = (ops->flags & DDE_HOST_FLAG_BLOCK_IO) != 0u;
+    if (dde_is_fs_module() && !has_block_io) return -ENOSYS;
     g_ops = ops;
     g_num_pci_drivers = g_num_timers = g_num_works = g_num_napis = 0;
     g_num_tasklets = g_num_kthreads = g_num_tracked_pages = 0;
@@ -1884,29 +1886,34 @@ int32_t dde_module_entry(const struct dde_host_ops *ops, struct dde_driver_api *
     }
     if (!ran_any) return -ENOENT;
 
-    *api = (struct dde_driver_api){
-        .abi_version = UEFI_DRIVERS_ABI_VERSION,
-        .driver_count = (uint32_t)g_num_pci_drivers,
-        .probe_pci = dde_probe_pci_impl,
-        .poll = dde_poll_impl,
-        .tx_packet = dde_tx_packet_impl,
-        .get_mac = dde_get_mac_impl,
-        .link_up = dde_link_up_impl,
-        .shutdown = dde_shutdown_impl,
-        .is_wifi = dde_is_wifi_module() ? 1u : 0u,
-        .wifi_scan = dde_mac80211_scan,
-        .wifi_connect = dde_mac80211_connect,
-        .wifi_disconnect = dde_mac80211_disconnect,
-        .wifi_status = dde_mac80211_status,
-        .is_fs = dde_is_fs_module() ? 1u : 0u,
-        .fs_flags = DDE_FS_MOUNT_RDONLY,
-        .fs_name = dde_is_fs_module() ? dde_vfs_fs_name() : NULL,
-        .fs_mount = dde_vfs_mount,
-        .fs_unmount = dde_vfs_unmount,
-        .fs_stat = dde_vfs_stat,
-        .fs_readdir = dde_vfs_readdir,
-        .fs_read = dde_vfs_read,
-        .fs_readlink = dde_vfs_readlink,
-    };
+    /* Populate base v1 network/Wi-Fi API fields individually so pre-FS hosts
+     * (without DDE_HOST_FLAG_BLOCK_IO) never receive writes past their buffer.
+     */
+    api->abi_version = UEFI_DRIVERS_ABI_VERSION;
+    api->driver_count = (uint32_t)g_num_pci_drivers;
+    api->probe_pci = dde_probe_pci_impl;
+    api->poll = dde_poll_impl;
+    api->tx_packet = dde_tx_packet_impl;
+    api->get_mac = dde_get_mac_impl;
+    api->link_up = dde_link_up_impl;
+    api->shutdown = dde_shutdown_impl;
+    api->is_wifi = dde_is_wifi_module() ? 1u : 0u;
+    api->reserved_wifi = 0u;
+    api->wifi_scan = dde_mac80211_scan;
+    api->wifi_connect = dde_mac80211_connect;
+    api->wifi_disconnect = dde_mac80211_disconnect;
+    api->wifi_status = dde_mac80211_status;
+
+    if (has_block_io) {
+        api->is_fs = dde_is_fs_module() ? 1u : 0u;
+        api->fs_flags = DDE_FS_MOUNT_RDONLY;
+        api->fs_name = dde_is_fs_module() ? dde_vfs_fs_name() : NULL;
+        api->fs_mount = dde_vfs_mount;
+        api->fs_unmount = dde_vfs_unmount;
+        api->fs_stat = dde_vfs_stat;
+        api->fs_readdir = dde_vfs_readdir;
+        api->fs_read = dde_vfs_read;
+        api->fs_readlink = dde_vfs_readlink;
+    }
     return 0;
 }
