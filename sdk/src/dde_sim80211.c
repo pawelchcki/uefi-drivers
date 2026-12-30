@@ -46,8 +46,14 @@ static bool sim80211_air_rx(const uint8_t *frame, size_t len) {
 static void sim80211_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *ctrl,
                         struct sk_buff *skb) {
     (void)ctrl;
+    if (!hw || !hw->priv) {
+        if (skb) dev_kfree_skb(skb);
+        return;
+    }
     struct sim80211_priv *priv = (struct sim80211_priv *)hw->priv;
-    if (skb && skb->len > 0 && skb->len + 16 <= 2048) {
+    if (skb && !skb_is_nonlinear(skb) && skb->len > 0 && skb->len <= 2048u - 16u &&
+        skb->data && skb->end >= skb->data &&
+        skb->len <= (size_t)(skb->end - skb->data)) {
         u8 air[2048];
         memset(air, 0xff, 6);             /* broadcast over air medium */
         memcpy(air + 6, priv->mac, 6);

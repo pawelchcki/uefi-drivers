@@ -3863,8 +3863,8 @@ static inline void __vlan_hwaccel_put_tag(struct sk_buff *skb, __be16 proto, u16
 static inline __be16 vlan_get_protocol(const struct sk_buff *skb) { return skb->protocol; }
 static inline bool pskb_may_pull(struct sk_buff *skb, unsigned int len) { return skb_headlen(skb) >= len; }
 static inline int skb_header_cloned(const struct sk_buff *skb) { (void)skb; return 0; }
-static inline int skb_linearize(struct sk_buff *skb) { (void)skb; return 0; }
-static inline int __skb_linearize(struct sk_buff *skb) { (void)skb; return 0; }
+int skb_linearize(struct sk_buff *skb);
+static inline int __skb_linearize(struct sk_buff *skb) { return skb_linearize(skb); }
 static inline void skb_tx_timestamp(struct sk_buff *skb) { (void)skb; }
 static inline bool skb_defer_rx_timestamp(struct sk_buff *skb) { (void)skb; return false; }
 static inline unsigned long schedule_timeout_uninterruptible(signed long timeout) {

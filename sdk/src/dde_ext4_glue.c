@@ -73,7 +73,13 @@ void ext4_mb_mark_bb(struct super_block *sb, ext4_fsblk_t block, int len, bool s
 int __init ext4_fc_init_dentry_cache(void) { return 0; }
 void ext4_fc_destroy_dentry_cache(void) {}
 void ext4_fc_init(struct super_block *sb, journal_t *journal) { (void)sb; (void)journal; }
-void ext4_fc_init_inode(struct inode *inode) { (void)inode; }
+void ext4_fc_init_inode(struct inode *inode) {
+    if (!inode) return;
+    struct ext4_inode_info *ei = EXT4_I(inode);
+    INIT_LIST_HEAD(&ei->i_fc_list);
+    INIT_LIST_HEAD(&ei->i_fc_dilist);
+    init_waitqueue_head(&ei->i_fc_wait);
+}
 void ext4_fc_track_range(handle_t *h, struct inode *i, ext4_lblk_t s, ext4_lblk_t e) {
     (void)h; (void)i; (void)s; (void)e;
 }

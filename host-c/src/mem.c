@@ -22,7 +22,7 @@ void *memmove(void *dst, const void *src, size_t n)
     if (d == s || n == 0) {
         return dst;
     }
-    if (d < s) {
+    if ((uintptr_t)d < (uintptr_t)s) {
         while (n--) {
             *d++ = *s++;
         }

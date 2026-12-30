@@ -15,6 +15,10 @@
 #include "efi_util.h"
 #include "sha256.h"
 
+#ifndef EFI_WARN_DELETE_FAILURE
+#define EFI_WARN_DELETE_FAILURE 1ULL
+#endif
+
 static const EFI_GUID g_sfs_guid = EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID;
 static const EFI_GUID g_file_info_guid = EFI_FILE_INFO_GUID;
 
@@ -67,8 +71,18 @@ static const char *test_sfs_hostile(EFI_BOOT_SERVICES *bs, struct udrv_fs *fs,
         return "udrv_fs_close succeeded while root handle open!";
     }
 
-    /* 2. Hostile RW attempts via EFI_FILE_PROTOCOL MUST return EFI_WRITE_PROTECTED */
+    /* 2. Hostile RW & invalid-arg attempts via EFI_FILE_PROTOCOL */
     EFI_FILE_PROTOCOL *bad = NULL;
+    if (root->Open(root, &bad, NULL, EFI_FILE_MODE_READ, 0) != EFI_INVALID_PARAMETER) {
+        if (bad) bad->Close(bad);
+        root->Close(root);
+        return "Open(NULL) did not return EFI_INVALID_PARAMETER";
+    }
+    if (root->Open(root, &bad, (const CHAR16 *)L"\\big_2m.bin", 0, 0) != EFI_INVALID_PARAMETER) {
+        if (bad) bad->Close(bad);
+        root->Close(root);
+        return "Open(mode=0) did not return EFI_INVALID_PARAMETER";
+    }
     if (root->Open(root, &bad, (const CHAR16 *)L"\\big_2m.bin",
                    EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0) != EFI_WRITE_PROTECTED) {
         if (bad) bad->Close(bad);
@@ -128,10 +142,10 @@ static const char *test_sfs_hostile(EFI_BOOT_SERVICES *bs, struct udrv_fs *fs,
         root->Close(root);
         return "file Write/SetInfo/Flush did not return EFI_WRITE_PROTECTED";
     }
-    /* Delete() closes handle per UEFI spec and must return EFI_WRITE_PROTECTED */
-    if (f_del->Delete(f_del) != EFI_WRITE_PROTECTED) {
+    /* Delete() closes handle per UEFI spec and returns EFI_WARN_DELETE_FAILURE */
+    if (f_del->Delete(f_del) != EFI_WARN_DELETE_FAILURE) {
         root->Close(root);
-        return "file Delete() did not return EFI_WRITE_PROTECTED";
+        return "file Delete() did not return EFI_WARN_DELETE_FAILURE";
     }
 
     /* 5. Streaming 2 MiB SHA-256 read via EFI_FILE_PROTOCOL in irregular chunks */
@@ -140,6 +154,14 @@ static const char *test_sfs_hostile(EFI_BOOT_SERVICES *bs, struct udrv_fs *fs,
                              EFI_FILE_MODE_READ, 0)) || !fbig) {
         root->Close(root);
         return "SFS Open(\\big_2m.bin) failed";
+    }
+    /* Relative Open() on a non-directory regular file MUST be rejected */
+    if (fbig->Open(fbig, &bad, (const CHAR16 *)L"empty.bin",
+                   EFI_FILE_MODE_READ, 0) != EFI_INVALID_PARAMETER) {
+        if (bad) bad->Close(bad);
+        fbig->Close(fbig);
+        root->Close(root);
+        return "relative Open() on regular file did not return EFI_INVALID_PARAMETER";
     }
     static uint8_t sbuf[65537];
     static const UINTN chunk_sizes[] = { 1, 7, 511, 513, 4095, 4097, 32767, 65537 };
@@ -265,6 +287,16 @@ static const char *run_stress(EFI_HANDLE img, EFI_BOOT_SERVICES *bs)
         udrv_fs_close(fs);
         return "hostile offset/NULL-buf check failed on /big_2m.bin";
     }
+    if (udrv_fs_stat(fs, "/big_2m.bin/", &st) >= 0 ||
+        udrv_fs_stat(fs, "/big_2m.bin/.", &st) >= 0 ||
+        udrv_fs_stat(fs, "/big_2m.bin/..", &st) >= 0) {
+        udrv_fs_close(fs);
+        return "non-dir trailing-slash/dot path unexpectedly succeeded";
+    }
+    if (udrv_fs_stat(fs, "/big_2m.bin", &st) != 0) {
+        udrv_fs_close(fs);
+        return "/big_2m.bin re-stat failed";
+    }
 
     static uint8_t rbuf[65537];
     static const size_t sizes[] = { 1, 7, 13, 511, 513, 4095, 4097, 16385, 65537 };
@@ -368,7 +400,46 @@ static const char *run_stress(EFI_HANDLE img, EFI_BOOT_SERVICES *bs)
             udrv_fs_close(fs);
             return "paginated readdir(/many) count != 220";
         }
+        /* Read several files in /many to stress inode lookup + eviction paths */
+        for (int k = 0; k < 32; ++k) {
+            char mpath[32];
+            mpath[0] = '/'; mpath[1] = 'm'; mpath[2] = 'a'; mpath[3] = 'n'; mpath[4] = 'y';
+            mpath[5] = '/'; mpath[6] = 'f';
+            mpath[7] = (char)('0' + (k / 100) % 10);
+            mpath[8] = (char)('0' + (k / 10) % 10);
+            mpath[9] = (char)('0' + (k % 10));
+            mpath[10] = '.'; mpath[11] = 't'; mpath[12] = 'x'; mpath[13] = 't'; mpath[14] = '\0';
+            char mbuf[16];
+            int64_t mgot = udrv_fs_read(fs, mpath, 0ULL, mbuf, sizeof(mbuf));
+            if (mgot != 9 || memcmp(mbuf, "file-", 5) != 0) {
+                udrv_fs_close(fs);
+                return "/many file read verification failed";
+            }
+        }
         many_ok = 1;
+    }
+
+    /* 5b. Compressed-extent verification (when /compress_test.bin exists) */
+    char compress_hex[65];
+    memset(compress_hex, 0, sizeof(compress_hex));
+    int compress_ok = 0;
+    if (udrv_fs_stat(fs, "/compress_test.bin", &st) == 0 && st.size > 0) {
+        struct udrv_sha256 csha;
+        udrv_sha256_init(&csha);
+        uint64_t coff = 0;
+        while (coff < st.size) {
+            size_t want = (size_t)(st.size - coff);
+            if (want > 16384u) want = 16384u;
+            int64_t got = udrv_fs_read(fs, "/compress_test.bin", coff, rbuf, want);
+            if (got <= 0) {
+                udrv_fs_close(fs);
+                return "/compress_test.bin read failed";
+            }
+            udrv_sha256_update(&csha, rbuf, (size_t)got);
+            coff += (uint64_t)got;
+        }
+        sha256_final_hex(&csha, compress_hex);
+        compress_ok = 1;
     }
 
     /* 6. POSIX symlink loop (-ELOOP), dangling (-ENOENT), chained symlinks */
@@ -410,6 +481,9 @@ static const char *run_stress(EFI_HANDLE img, EFI_BOOT_SERVICES *bs)
     log_str(" sparse_ok="); log_u64((uint64_t)sparse_ok);
     if (sparse_ok) {
         log_str(" sparse_sha256="); log_str(sparse_hex);
+    }
+    if (compress_ok) {
+        log_str(" compress_ok=1 compress_sha256="); log_str(compress_hex);
     }
     log_str(" deep_ok="); log_u64((uint64_t)deep_ok);
     log_str(" many_ok="); log_u64((uint64_t)many_ok);

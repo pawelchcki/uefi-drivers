@@ -266,7 +266,9 @@ static int dde_xfs_verify_log_clean(struct xfs_mount *mp,
     xfs_lsn_t best_lsn = 0;
     xfs_lsn_t best_tail_lsn = 0;
     u32 best_num_ops = 0;
-    u32 best_hdr_bblks = 1;
+    u32 best_h_ver = 0;
+    u32 best_h_size = 0;
+    u32 best_h_len = 0;
 
     for (int off = 0; off < num_bblks; off += chunk_bblks) {
         int n = num_bblks - off;
@@ -297,14 +299,9 @@ static int dde_xfs_verify_log_clean(struct xfs_mount *mp,
                     best_lsn = be64_to_cpu(hdr->h_lsn);
                     best_tail_lsn = be64_to_cpu(hdr->h_tail_lsn);
                     best_num_ops = be32_to_cpu(hdr->h_num_logops);
-                    u32 h_len = be32_to_cpu(hdr->h_len);
-                    u32 h_ver = be32_to_cpu(hdr->h_version);
-                    if (h_ver == XLOG_VERSION_2 && h_len > XLOG_HEADER_CYCLE_SIZE) {
-                        best_hdr_bblks = (h_len + XLOG_HEADER_CYCLE_SIZE - 1u) /
-                                         XLOG_HEADER_CYCLE_SIZE;
-                    } else {
-                        best_hdr_bblks = 1u;
-                    }
+                    best_h_ver = be32_to_cpu(hdr->h_version);
+                    best_h_size = be32_to_cpu(hdr->h_size);
+                    best_h_len = be32_to_cpu(hdr->h_len);
                 }
             }
         }
@@ -323,7 +320,21 @@ static int dde_xfs_verify_log_clean(struct xfs_mount *mp,
         return -EROFS;
     }
 
-    int op_blk = (best_blk + (int)best_hdr_bblks) % num_bblks;
+    /* Compute header length in 512-byte blocks per xlog_logrec_hblks(). */
+    u32 best_hdr_bblks = 1u;
+    if (xfs_has_logv2(mp) && (best_h_ver & XLOG_VERSION_2)) {
+        u32 eff_size = best_h_size ? best_h_size : best_h_len;
+        if (eff_size > XLOG_MAX_RECORD_BSIZE) {
+            kfree(buf);
+            return -EROFS;
+        }
+        if (eff_size > XLOG_HEADER_CYCLE_SIZE) {
+            best_hdr_bblks = (u32)(((u64)eff_size + XLOG_HEADER_CYCLE_SIZE - 1ULL) /
+                                   XLOG_HEADER_CYCLE_SIZE);
+        }
+    }
+
+    int op_blk = (int)(((u64)best_blk + best_hdr_bblks) % (u64)num_bblks);
     if (dde_host_block_read((u64)(blk_offset + op_blk) << BBSHIFT, buf, BBSIZE) != 0) {
         kfree(buf);
         return -EIO;
@@ -336,12 +347,34 @@ static int dde_xfs_verify_log_clean(struct xfs_mount *mp,
 
 int xfs_log_mount(struct xfs_mount *mp, struct xfs_buftarg *log_target,
                   xfs_daddr_t blk_offset, int num_bblks) {
-    return dde_xfs_verify_log_clean(mp, log_target, blk_offset, num_bblks);
+    int err = dde_xfs_verify_log_clean(mp, log_target, blk_offset, num_bblks);
+    if (err)
+        return err;
+    struct xlog *log = kzalloc(sizeof(*log), GFP_KERNEL);
+    if (!log)
+        return -ENOMEM;
+    log->l_mp = mp;
+    log->l_targ = log_target;
+    log->l_logBBstart = blk_offset;
+    log->l_logBBsize = num_bblks;
+    log->l_logsize = BBTOB(num_bblks);
+    mp->m_log = log;
+    return 0;
 }
 int xfs_log_mount_finish(struct xfs_mount *mp) { (void)mp; return 0; }
-void xfs_log_mount_cancel(struct xfs_mount *mp) { (void)mp; }
+void xfs_log_mount_cancel(struct xfs_mount *mp) {
+    if (mp && mp->m_log) {
+        kfree(mp->m_log);
+        mp->m_log = NULL;
+    }
+}
 void xfs_log_unmount(struct xfs_mount *mp) {
-    if (mp && mp->m_ddev_targp)
+    if (!mp) return;
+    if (mp->m_log) {
+        kfree(mp->m_log);
+        mp->m_log = NULL;
+    }
+    if (mp->m_ddev_targp)
         xfs_buftarg_drain(mp->m_ddev_targp);
 }
 void xfs_log_clean(struct xfs_mount *mp) { (void)mp; }

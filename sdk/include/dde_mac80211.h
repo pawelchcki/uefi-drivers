@@ -322,6 +322,7 @@ struct task_struct {
     void *data;
     void *stack_base;
     void *sp;
+    int   ret;
     bool  running;
     bool  parked;
     bool  should_stop;

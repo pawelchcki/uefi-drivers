@@ -6,7 +6,6 @@
 /* Minimal VirtIO 1.0 bus implementation for UEFI DDE. */
 #define MAX_VIRTIO_DRIVERS 4
 static struct virtio_driver *g_virtio_drivers[MAX_VIRTIO_DRIVERS];
-static int g_num_virtio_drivers = 0;
 static struct virtio_device *g_active_vdev = NULL;
 static int g_virtio_next_index = 0;
 
@@ -46,7 +45,7 @@ int virtio_device_reset_prepare(struct virtio_device *dev) { (void)dev; return 0
 int virtio_device_reset_done(struct virtio_device *dev) { (void)dev; return 0; }
 
 static struct virtio_driver *find_virtio_driver(const struct virtio_device *dev) {
-    for (int i = 0; i < g_num_virtio_drivers; i++) {
+    for (int i = 0; i < MAX_VIRTIO_DRIVERS; i++) {
         struct virtio_driver *drv = g_virtio_drivers[i];
         if (!drv || !drv->id_table) continue;
         for (const struct virtio_device_id *id = drv->id_table; id->device; id++) {
@@ -159,13 +158,19 @@ void unregister_virtio_device(struct virtio_device *dev) {
 
 int __register_virtio_driver(struct virtio_driver *drv, struct module *owner) {
     (void)owner;
-    if (!drv || g_num_virtio_drivers >= MAX_VIRTIO_DRIVERS) return -ENOMEM;
-    g_virtio_drivers[g_num_virtio_drivers++] = drv;
+    if (!drv) return -EINVAL;
+    int free_slot = -1;
+    for (int i = 0; i < MAX_VIRTIO_DRIVERS; i++) {
+        if (g_virtio_drivers[i] == drv) return 0;
+        if (!g_virtio_drivers[i] && free_slot < 0) free_slot = i;
+    }
+    if (free_slot < 0) return -ENOMEM;
+    g_virtio_drivers[free_slot] = drv;
     return 0;
 }
 
 void unregister_virtio_driver(struct virtio_driver *drv) {
-    for (int i = 0; i < g_num_virtio_drivers; i++) {
+    for (int i = 0; i < MAX_VIRTIO_DRIVERS; i++) {
         if (g_virtio_drivers[i] == drv) g_virtio_drivers[i] = NULL;
     }
 }

@@ -17,10 +17,22 @@
 #define UDRV_PAGE1_MAX_CHUNKS 32u
 #define UDRV_MAX_DMA_MAPS     512u
 
+#ifndef EFI_ALREADY_STARTED
+#define EFI_ALREADY_STARTED   EFI_ERR(20)
+#endif
+
 struct udrv_pool_hdr {
     uint64_t magic;
     uint64_t meta;
     void    *raw;
+};
+
+struct udrv_page1_chunk {
+    void    *base;
+    /* 256-bit free bitmap for the 256 4 KiB pages in this 1 MiB chunk:
+     * bit = 1 means free, bit = 0 means allocated.
+     */
+    uint64_t free_bits[4];
 };
 
 struct udrv_dma_map {
@@ -59,8 +71,9 @@ struct udrv_host_state {
     void                *pool_slabs[UDRV_POOL_MAX_SLABS];
     size_t               pool_slab_count;
     void                *page1_free;
-    void                *page1_chunks[UDRV_PAGE1_MAX_CHUNKS];
+    struct udrv_page1_chunk page1_chunks[UDRV_PAGE1_MAX_CHUNKS];
     size_t               page1_chunk_count;
+    EFI_PCI_IO_PROTOCOL *freelist_pci_io;
     struct udrv_dma_map  dma_maps[UDRV_MAX_DMA_MAPS];
     size_t               dma_map_high_water;
     int                  dma_logged;
@@ -226,10 +239,10 @@ static void *alloc_dma_pages_raw(struct udrv_host_state *st, size_t pages)
     if (!ptr) {
         EFI_PHYSICAL_ADDRESS addr = 0xFFFFFFFFULL;
         if (EFI_ERROR(st->bs->AllocatePages(AllocateMaxAddress, EfiBootServicesData,
-                                            (UINTN)pages, &addr))) {
+                                            (UINTN)pages, &addr)) || addr == 0) {
             addr = 0;
             if (EFI_ERROR(st->bs->AllocatePages(AllocateAnyPages, EfiBootServicesData,
-                                                (UINTN)pages, &addr))) {
+                                                (UINTN)pages, &addr)) || addr == 0) {
                 return NULL;
             }
         }
@@ -255,7 +268,35 @@ static void *alloc_dma_pages_raw(struct udrv_host_state *st, size_t pages)
     return ptr;
 }
 
-static void free_dma_pages_raw(struct udrv_host_state *st, void *ptr, size_t pages)
+static struct udrv_dma_map *find_dma_map_by_base(struct udrv_host_state *st, const void *base)
+{
+    if (!st || !base) {
+        return NULL;
+    }
+    size_t limit = st->dma_map_high_water;
+    if (limit > UDRV_MAX_DMA_MAPS) {
+        limit = UDRV_MAX_DMA_MAPS;
+    }
+    for (size_t i = 0; i < limit; ++i) {
+        if (st->dma_maps[i].used && st->dma_maps[i].host == base) {
+            return &st->dma_maps[i];
+        }
+    }
+    return NULL;
+}
+
+static void sync_freelist_pci_io(struct udrv_host_state *st)
+{
+    if (st->freelist_pci_io != st->pci_io) {
+        for (size_t b = 0; b < UDRV_POOL_BUCKETS; ++b) {
+            st->pool_free[b] = NULL;
+        }
+        st->page1_free = NULL;
+        st->freelist_pci_io = st->pci_io;
+    }
+}
+
+static void free_dma_pages_raw(struct udrv_host_state *st, void *ptr)
 {
     if (!st || !st->bs || !ptr) {
         return;
@@ -286,7 +327,7 @@ static void free_dma_pages_raw(struct udrv_host_state *st, void *ptr, size_t pag
             return;
         }
     }
-    (void)st->bs->FreePages((EFI_PHYSICAL_ADDRESS)(uintptr_t)ptr, (UINTN)(pages ? pages : 1u));
+    /* Safely ignore untracked / already-freed pointers instead of corrupting UEFI FreePages. */
 }
 
 static void forget_tracked_ptr(void **arr, size_t *count, void *ptr)
@@ -295,6 +336,18 @@ static void forget_tracked_ptr(void **arr, size_t *count, void *ptr)
         if (arr[i] == ptr) {
             arr[i] = arr[*count - 1u];
             arr[*count - 1u] = NULL;
+            (*count)--;
+            return;
+        }
+    }
+}
+
+static void forget_page1_chunk(struct udrv_page1_chunk *arr, size_t *count, void *base)
+{
+    for (size_t i = 0; i < *count; ++i) {
+        if (arr[i].base == base) {
+            arr[i] = arr[*count - 1u];
+            memset(&arr[*count - 1u], 0, sizeof(arr[0]));
             (*count)--;
             return;
         }
@@ -310,16 +363,16 @@ static void reset_pci_alloc_state(struct udrv_host_state *st, EFI_PCI_IO_PROTOCO
         st->pool_free[b] = NULL;
     }
     st->page1_free = NULL;
+    st->freelist_pci_io = st->pci_io;
     if (!pci_io) {
         return;
     }
     for (size_t i = 0; i < UDRV_MAX_DMA_MAPS; ++i) {
         if (st->dma_maps[i].used && st->dma_maps[i].pci_io == pci_io) {
             void *host = st->dma_maps[i].host;
-            size_t pgs = st->dma_maps[i].pages;
             forget_tracked_ptr(st->pool_slabs, &st->pool_slab_count, host);
-            forget_tracked_ptr(st->page1_chunks, &st->page1_chunk_count, host);
-            free_dma_pages_raw(st, host, pgs);
+            forget_page1_chunk(st->page1_chunks, &st->page1_chunk_count, host);
+            free_dma_pages_raw(st, host);
         }
     }
 }
@@ -330,6 +383,7 @@ static void * UDRV_SYSV_ABI host_alloc_pages(void *ctx, size_t num_pages)
     if (!st) {
         return NULL;
     }
+    sync_freelist_pci_io(st);
     size_t pages = num_pages ? num_pages : 1u;
     /* Carve single 4 KiB pages (e.g. RX page_pool buffers) from 1 MiB
      * pre-mapped IOMMU chunks so we use ~8 PciIo->Map() calls instead of 2048.
@@ -343,7 +397,11 @@ static void * UDRV_SYSV_ABI host_alloc_pages(void *ctx, size_t num_pages)
             if (!chunk) {
                 return NULL;
             }
-            st->page1_chunks[st->page1_chunk_count++] = chunk;
+            struct udrv_page1_chunk *c = &st->page1_chunks[st->page1_chunk_count++];
+            c->base = chunk;
+            for (size_t w = 0; w < 4u; ++w) {
+                c->free_bits[w] = ~0ULL;
+            }
             for (size_t i = 0; i < UDRV_PAGE1_CHUNK_PGS; ++i) {
                 void *pg = chunk + i * 4096u;
                 *(void **)pg = st->page1_free;
@@ -352,6 +410,16 @@ static void * UDRV_SYSV_ABI host_alloc_pages(void *ctx, size_t num_pages)
         }
         void *pg = st->page1_free;
         st->page1_free = *(void **)pg;
+        uintptr_t p = (uintptr_t)pg;
+        size_t chunk_bytes = UDRV_PAGE1_CHUNK_PGS * 4096u;
+        for (size_t i = 0; i < st->page1_chunk_count; ++i) {
+            uintptr_t base = (uintptr_t)st->page1_chunks[i].base;
+            if (p >= base && (size_t)(p - base) < chunk_bytes) {
+                size_t idx = (size_t)(p - base) / 4096u;
+                st->page1_chunks[i].free_bits[idx >> 6] &= ~(1ULL << (idx & 63u));
+                break;
+            }
+        }
         memset(pg, 0, 4096u);
         return pg;
     }
@@ -364,30 +432,46 @@ static void UDRV_SYSV_ABI host_free_pages(void *ctx, void *ptr, size_t num_pages
     if (!st || !ptr) {
         return;
     }
-    size_t pages = num_pages ? num_pages : 1u;
-    if (pages == 1u) {
-        uintptr_t p = (uintptr_t)ptr;
-        size_t chunk_bytes = UDRV_PAGE1_CHUNK_PGS * 4096u;
-        for (size_t i = 0; i < st->page1_chunk_count; ++i) {
-            uintptr_t base = (uintptr_t)st->page1_chunks[i];
-            if (p >= base && p < base + chunk_bytes) {
-                *(void **)ptr = st->page1_free;
-                st->page1_free = ptr;
+    sync_freelist_pci_io(st);
+    uintptr_t p = (uintptr_t)ptr;
+    size_t chunk_bytes = UDRV_PAGE1_CHUNK_PGS * 4096u;
+    for (size_t i = 0; i < st->page1_chunk_count; ++i) {
+        uintptr_t base = (uintptr_t)st->page1_chunks[i].base;
+        if (p >= base && (size_t)(p - base) < chunk_bytes) {
+            /* Address falls inside a 1 MiB page1 chunk: NEVER fall through to
+             * free_dma_pages_raw. Only allow freeing a single page-aligned
+             * currently-allocated page.
+             */
+            size_t off = (size_t)(p - base);
+            if (num_pages != 1u || (off & 4095u) != 0u) {
                 return;
             }
+            size_t idx = off / 4096u;
+            uint64_t mask = 1ULL << (idx & 63u);
+            if ((st->page1_chunks[i].free_bits[idx >> 6] & mask) != 0ULL) {
+                return;
+            }
+            st->page1_chunks[i].free_bits[idx >> 6] |= mask;
+            struct udrv_dma_map *dm = find_dma_map_by_base(st, st->page1_chunks[i].base);
+            if (dm && dm->pci_io == st->pci_io) {
+                *(void **)ptr = st->page1_free;
+                st->page1_free = ptr;
+            }
+            return;
         }
     }
-    free_dma_pages_raw(st, ptr, pages);
+    free_dma_pages_raw(st, ptr);
 }
 
 static void * UDRV_SYSV_ABI host_alloc_pool(void *ctx, size_t size, size_t align)
 {
     struct udrv_host_state *st = (struct udrv_host_state *)ctx;
-    if (!st) {
+    if (!st || align > (1u << 20)) {
         return NULL;
     }
+    sync_freelist_pci_io(st);
     size_t a = 64u;
-    while (a < align && a < (1u << 20)) {
+    while (a < align) {
         a <<= 1;
     }
     /* Allocate all driver pool memory (skbs, RX frags, DMA structs) below 4 GiB
@@ -450,16 +534,74 @@ static void UDRV_SYSV_ABI host_free_pool(void *ctx, void *ptr)
     if (!st || !ptr) {
         return;
     }
+    sync_freelist_pci_io(st);
+    uintptr_t p = (uintptr_t)ptr;
+    if ((p & (_Alignof(struct udrv_pool_hdr) - 1u)) != 0u) {
+        return;
+    }
+    size_t limit = st->dma_map_high_water;
+    if (limit > UDRV_MAX_DMA_MAPS) {
+        limit = UDRV_MAX_DMA_MAPS;
+    }
+    size_t map_idx = UDRV_MAX_DMA_MAPS;
+    uintptr_t base = 0;
+    size_t len = 0;
+    for (size_t i = 0; i < limit; ++i) {
+        if (!st->dma_maps[i].used || !st->dma_maps[i].host) {
+            continue;
+        }
+        uintptr_t b = (uintptr_t)st->dma_maps[i].host;
+        size_t l = st->dma_maps[i].pages * 4096u;
+        if (p >= b && (size_t)(p - b) >= sizeof(struct udrv_pool_hdr) &&
+            (size_t)(p - b) <= l) {
+            map_idx = i;
+            base = b;
+            len = l;
+            break;
+        }
+    }
+    if (map_idx == UDRV_MAX_DMA_MAPS) {
+        return;
+    }
     struct udrv_pool_hdr *hdr = ((struct udrv_pool_hdr *)ptr) - 1;
     uint64_t magic = hdr->magic;
     uint64_t meta = hdr->meta;
     void *raw = hdr->raw;
-    hdr->magic = 0;
-    if (magic == UDRV_POOL_SLAB_MAGIC && raw && meta < UDRV_POOL_BUCKETS) {
-        *(void **)raw = st->pool_free[meta];
-        st->pool_free[meta] = raw;
-    } else if (magic == UDRV_POOL_PAGES_MAGIC && raw && meta > 0) {
-        host_free_pages(ctx, raw, (size_t)meta);
+    if (!raw) {
+        return;
+    }
+    uintptr_t r = (uintptr_t)raw;
+    if (magic == UDRV_POOL_SLAB_MAGIC && meta < UDRV_POOL_BUCKETS) {
+        size_t slot_sz = (size_t)128u << meta;
+        if (r < base || (size_t)(r - base) >= len ||
+            len - (size_t)(r - base) < slot_sz ||
+            ((size_t)(r - base) % slot_sz) != 0u ||
+            (size_t)(p - base) < 64u || r + 64u != p) {
+            return;
+        }
+        hdr->magic = 0;
+        if (st->dma_maps[map_idx].pci_io == st->pci_io) {
+            *(void **)raw = st->pool_free[meta];
+            st->pool_free[meta] = raw;
+        }
+    } else if (magic == UDRV_POOL_PAGES_MAGIC && meta > 0 &&
+               meta <= st->dma_maps[map_idx].pages) {
+        size_t meta_pages = (size_t)meta;
+        if (r < base || r >= p || ((size_t)(r - base) & 4095u) != 0u) {
+            return;
+        }
+        size_t r_page_off = (size_t)(r - base) / 4096u;
+        if (r_page_off > st->dma_maps[map_idx].pages - meta_pages) {
+            return;
+        }
+        if (meta_pages > 1u && (r != base || meta_pages != st->dma_maps[map_idx].pages)) {
+            return;
+        }
+        if ((size_t)(p - r) > meta_pages * 4096u) {
+            return;
+        }
+        hdr->magic = 0;
+        host_free_pages(ctx, raw, meta_pages);
     }
 }
 
@@ -483,7 +625,7 @@ static uint64_t UDRV_SYSV_ABI host_dma_addr(void *ctx, const void *cpu_addr)
         }
         uintptr_t base = (uintptr_t)st->dma_maps[i].host;
         size_t len = st->dma_maps[i].pages * 4096u;
-        if (p >= base && p < base + len) {
+        if (p >= base && (size_t)(p - base) < len) {
             return (uint64_t)(st->dma_maps[i].dev + (EFI_PHYSICAL_ADDRESS)(p - base));
         }
     }
@@ -553,11 +695,18 @@ static int32_t UDRV_SYSV_ABI host_read_firmware(void *ctx, const char *name,
     if (rc != 0) {
         return rc;
     }
+    if ((!raw && len > 0) || len > (SIZE_MAX / 2u) ||
+        len > SIZE_MAX - 64u - sizeof(struct udrv_pool_hdr) - 4095u) {
+        if (raw && st->bs && st->bs->FreePool) {
+            st->bs->FreePool(raw);
+        }
+        return -22;
+    }
     uint8_t *copy = (uint8_t *)host_alloc_pool(ctx, len ? len : 1u, 64u);
     if (copy && raw && len > 0) {
         memcpy(copy, raw, len);
     }
-    if (raw) {
+    if (raw && st->bs && st->bs->FreePool) {
         st->bs->FreePool(raw);
     }
     if (!copy) {
@@ -638,8 +787,7 @@ static void teardown_module_inplace(struct udrv_module *mod)
     if (mod->state.bs) {
         for (size_t i = 0; i < UDRV_MAX_DMA_MAPS; ++i) {
             if (mod->state.dma_maps[i].used && mod->state.dma_maps[i].host) {
-                free_dma_pages_raw(&mod->state, mod->state.dma_maps[i].host,
-                                   mod->state.dma_maps[i].pages);
+                free_dma_pages_raw(&mod->state, mod->state.dma_maps[i].host);
             }
         }
         mod->state.pool_slab_count = 0;
@@ -648,6 +796,7 @@ static void teardown_module_inplace(struct udrv_module *mod)
         }
         mod->state.page1_chunk_count = 0;
         mod->state.page1_free = NULL;
+        mod->state.freelist_pci_io = NULL;
     }
     udrv_elf_unload(&mod->elf);
 }
@@ -673,7 +822,8 @@ static int init_module_inplace(struct udrv_module *mod,
     if (alloc_rx_ring) {
         size_t pages = (sizeof(struct udrv_rx_ring) + 4095u) / 4096u;
         EFI_PHYSICAL_ADDRESS addr = 0;
-        if (EFI_ERROR(bs->AllocatePages(AllocateAnyPages, EfiBootServicesData, pages, &addr))) {
+        if (EFI_ERROR(bs->AllocatePages(AllocateAnyPages, EfiBootServicesData, pages, &addr)) ||
+            addr == 0) {
             goto fail;
         }
         mod->state.rx_ring = (struct udrv_rx_ring *)(uintptr_t)addr;
@@ -758,6 +908,7 @@ static int32_t try_probe_pci_device(struct udrv_module *mod, const struct udrv_p
     }
     reset_pci_alloc_state(&mod->state, mod->state.pci_io);
     mod->state.pci_io = pci->pci_io;
+    mod->state.freelist_pci_io = pci->pci_io;
     struct dde_pci_desc desc;
     make_pci_desc(pci, &desc);
     int32_t rc = mod->api.probe_pci(&desc);
@@ -766,6 +917,7 @@ static int32_t try_probe_pci_device(struct udrv_module *mod, const struct udrv_p
     } else {
         reset_pci_alloc_state(&mod->state, pci->pci_io);
         mod->state.pci_io = NULL;
+        mod->state.freelist_pci_io = NULL;
     }
     return rc;
 }
@@ -826,6 +978,13 @@ static int snp_send_frame(struct udrv_net *net, const uint8_t *frame, size_t len
     if (!net->snp || len > sizeof(net->snp_tx_buf)) {
         return 0;
     }
+    /* Drain any stale TX completion before touching snp_tx_buf. */
+    for (int d = 0; d < 64; ++d) {
+        void *stale = NULL;
+        if (EFI_ERROR(net->snp->GetStatus(net->snp, NULL, &stale)) || !stale) {
+            break;
+        }
+    }
     size_t wire_len = len < 60u ? 60u : len;
     memcpy(net->snp_tx_buf, frame, len);
     if (wire_len > len) {
@@ -836,6 +995,7 @@ static int snp_send_frame(struct udrv_net *net, const uint8_t *frame, size_t len
         (void)net->snp->GetStatus(net->snp, NULL, &tx_done);
         if (!EFI_ERROR(net->snp->Transmit(net->snp, 0, wire_len, net->snp_tx_buf,
                                           NULL, NULL, NULL))) {
+            tx_done = NULL;
             for (int r = 0; r < 200000 && tx_done != (void *)net->snp_tx_buf; ++r) {
                 tx_done = NULL;
                 (void)net->snp->GetStatus(net->snp, NULL, &tx_done);
@@ -909,8 +1069,24 @@ struct udrv_net *udrv_net_open_snp(EFI_BOOT_SERVICES *bs,
     if (!snp) {
         return NULL;
     }
-    if (snp->Mode && snp->Mode->State == 0u) (void)snp->Start(snp);
-    if (snp->Mode && snp->Mode->State == 1u) (void)snp->Initialize(snp, 0, 0);
+    if (snp->Mode && snp->Mode->State == 0u) {
+        EFI_STATUS st = snp->Start ? snp->Start(snp) : EFI_UNSUPPORTED;
+        if (EFI_ERROR(st) && st != EFI_ALREADY_STARTED) {
+            if (exclusive && bs->CloseProtocol) {
+                (void)bs->CloseProtocol(snp_handle, &g_host_snp_guid, image_handle, NULL);
+            }
+            return NULL;
+        }
+    }
+    if (snp->Mode && snp->Mode->State == 1u) {
+        EFI_STATUS st = snp->Initialize ? snp->Initialize(snp, 0, 0) : EFI_UNSUPPORTED;
+        if (EFI_ERROR(st) && st != EFI_ALREADY_STARTED) {
+            if (exclusive && bs->CloseProtocol) {
+                (void)bs->CloseProtocol(snp_handle, &g_host_snp_guid, image_handle, NULL);
+            }
+            return NULL;
+        }
+    }
     (void)snp->ReceiveFilters(snp,
                               EFI_SIMPLE_NETWORK_RECEIVE_UNICAST |
                               EFI_SIMPLE_NETWORK_RECEIVE_BROADCAST,
@@ -1008,6 +1184,9 @@ size_t udrv_net_recv_raw(struct udrv_net *net, uint8_t *out_buf, size_t buf_cap)
                                                      NULL, NULL, NULL))) {
             return 0;
         }
+        if (buf_sz == 0 || buf_sz > buf_cap) {
+            return 0;
+        }
         net->mod.state.rx_count++;
         return (size_t)buf_sz;
     }
@@ -1050,7 +1229,7 @@ int32_t udrv_net_wifi_connect(struct udrv_net *net,
                               const char *ssid, size_t ssid_len,
                               const char *passphrase, size_t pass_len)
 {
-    if (!net || !ssid || !net->mod.api.wifi_connect) return -22;
+    if (!net || !ssid || (!passphrase && pass_len > 0) || !net->mod.api.wifi_connect) return -22;
     return net->mod.api.wifi_connect((const uint8_t *)ssid, ssid_len,
                                      (const uint8_t *)passphrase, pass_len);
 }

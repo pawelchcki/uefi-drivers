@@ -47,7 +47,11 @@ int32_t udrv_pci_enable_io_mem_bm(EFI_PCI_IO_PROTOCOL *pci)
     uint64_t desired = (EFI_PCI_IO_ATTRIBUTE_IO | EFI_PCI_IO_ATTRIBUTE_MEMORY |
                         EFI_PCI_IO_ATTRIBUTE_BUS_MASTER) & supported;
     if (EFI_ERROR(pci->Attributes(pci, EfiPciIoAttributeOperationEnable, desired, NULL))) {
-        udrv_pci_write_cfg(pci, 0x04u, 2u, udrv_pci_read_cfg(pci, 0x04u, 2u) | 0x0007u);
+        uint32_t cmd = udrv_pci_read_cfg(pci, 0x04u, 2u);
+        if (cmd == 0xFFFFFFFFu || (cmd & 0xFFFFu) == 0xFFFFu) {
+            return -19;
+        }
+        udrv_pci_write_cfg(pci, 0x04u, 2u, cmd | 0x0007u);
     }
     return 0;
 }
@@ -63,26 +67,32 @@ static void read_bars_readonly(EFI_BOOT_SERVICES *bs, EFI_PCI_IO_PROTOCOL *pci,
         const uint8_t *desc = (const uint8_t *)resources;
         /* ACPI 2.0 QWord Address Space Descriptor (EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR). */
         if (desc[0] == 0x8Au) {
-            uint8_t res_type = desc[3];
-            uint64_t addr = 0;
-            uint64_t len = 0;
-            memcpy(&addr, desc + 14, sizeof(addr));
-            memcpy(&len, desc + 38, sizeof(len));
-            if (len > 0) {
-                if (res_type == 1u) {
-                    info->bar_addr[i] = addr;
-                    info->bar_len[i] = len;
-                    info->bar_flags[i] = UDRV_IORESOURCE_IO;
-                } else if (res_type == 0u) {
-                    uint32_t lo = udrv_pci_read_cfg(pci, 0x10u + (uint32_t)i * 4u, 4u);
-                    int is_64 = ((lo >> 1) & 0x3u) == 2u;
-                    info->bar_addr[i] = addr;
-                    info->bar_len[i] = len;
-                    info->bar_flags[i] = is_64
-                        ? (UDRV_IORESOURCE_MEM | UDRV_IORESOURCE_MEM_64)
-                        : UDRV_IORESOURCE_MEM;
-                    if (is_64 && i + 1 < 6) {
-                        ++i;
+            uint16_t desc_len = (uint16_t)desc[1] | (uint16_t)((uint16_t)desc[2] << 8);
+            if (desc_len >= 43u) {
+                uint8_t res_type = desc[3];
+                uint64_t addr_min = 0;
+                uint64_t trans_off = 0;
+                uint64_t len = 0;
+                memcpy(&addr_min, desc + 14, sizeof(addr_min));
+                memcpy(&trans_off, desc + 30, sizeof(trans_off));
+                memcpy(&len, desc + 38, sizeof(len));
+                uint64_t addr = addr_min + trans_off;
+                if (len > 0) {
+                    if (res_type == 1u) {
+                        info->bar_addr[i] = addr;
+                        info->bar_len[i] = len;
+                        info->bar_flags[i] = UDRV_IORESOURCE_IO;
+                    } else if (res_type == 0u) {
+                        uint32_t lo = udrv_pci_read_cfg(pci, 0x10u + (uint32_t)i * 4u, 4u);
+                        int is_64 = (i + 1 < 6) && (((lo >> 1) & 0x3u) == 2u);
+                        info->bar_addr[i] = addr;
+                        info->bar_len[i] = len;
+                        info->bar_flags[i] = is_64
+                            ? (UDRV_IORESOURCE_MEM | UDRV_IORESOURCE_MEM_64)
+                            : UDRV_IORESOURCE_MEM;
+                        if (is_64) {
+                            ++i;
+                        }
                     }
                 }
             }

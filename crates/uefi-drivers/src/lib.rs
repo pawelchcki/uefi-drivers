@@ -43,6 +43,7 @@ pub const IORESOURCE_MEM_64: u32 = 0x0010_0000;
 const UDRV_PCI_ANY_ID: u16 = 0xFFFF;
 const MAX_PCI_DEVS: usize = 64;
 const MAX_RX_FRAME: usize = 4096;
+const MAX_SCAN_BSS: usize = 64;
 
 /// Logger callback receiving driver `printk` lines.
 pub type LogFn = fn(&str);
@@ -374,7 +375,7 @@ struct CallbackBox {
 }
 
 extern "C" fn log_trampoline(ctx: *mut c_void, _level: u32, msg: *const c_char, len: usize) {
-    if ctx.is_null() || msg.is_null() || len == 0 {
+    if ctx.is_null() || msg.is_null() || len == 0 || len > isize::MAX as usize {
         return;
     }
     let cb = unsafe { &*(ctx as *const CallbackBox) };
@@ -418,8 +419,9 @@ extern "C" fn fw_trampoline(
             }
             0
         }
+        Err(0) => -1,
         Err(e) => {
-            if e < 0 { e } else { -e }
+            if e < 0 { e } else { e.checked_neg().unwrap_or(-1) }
         }
     }
 }
@@ -475,7 +477,7 @@ pub fn disconnect_snp_on_pci_net() -> usize {
 /// A loaded `.udrv` module prior to (or independent of) PCI device binding.
 pub struct DdeModule {
     raw: *mut UdrvModule,
-    _cb: Box<CallbackBox>,
+    cb: *mut CallbackBox,
 }
 
 impl DdeModule {
@@ -484,8 +486,8 @@ impl DdeModule {
         logger: Option<LogFn>,
         fw_loader: Option<FirmwareLoaderFn>,
     ) -> Result<Self, &'static str> {
-        let cb = Box::new(CallbackBox { logger, fw_loader });
-        let cb_ptr = (&*cb as *const CallbackBox).cast::<c_void>().cast_mut();
+        let cb = Box::into_raw(Box::new(CallbackBox { logger, fw_loader }));
+        let cb_ptr = cb.cast::<c_void>();
         let raw = unsafe {
             udrv_module_load(
                 boot_services_ptr(),
@@ -498,9 +500,10 @@ impl DdeModule {
             )
         };
         if raw.is_null() {
+            unsafe { drop(Box::from_raw(cb)) };
             return Err("udrv_module_load failed");
         }
-        Ok(Self { raw, _cb: cb })
+        Ok(Self { raw, cb })
     }
 
     pub fn driver_count(&self) -> u32 {
@@ -520,6 +523,10 @@ impl DdeModule {
             unsafe { udrv_module_shutdown(self.raw) };
             self.raw = ptr::null_mut();
         }
+        if !self.cb.is_null() {
+            unsafe { drop(Box::from_raw(self.cb)) };
+            self.cb = ptr::null_mut();
+        }
     }
 }
 
@@ -532,7 +539,7 @@ impl Drop for DdeModule {
 /// Loaded and probed Ethernet or Wi-Fi `.udrv` device backed by `host-c/`.
 pub struct DdeNetDevice {
     raw: *mut UdrvNet,
-    _cb: Box<CallbackBox>,
+    cb: *mut CallbackBox,
 }
 
 impl DdeNetDevice {
@@ -550,8 +557,8 @@ impl DdeNetDevice {
         logger: Option<LogFn>,
         fw_loader: Option<FirmwareLoaderFn>,
     ) -> Result<Self, &'static str> {
-        let cb = Box::new(CallbackBox { logger, fw_loader });
-        let cb_ptr = (&*cb as *const CallbackBox).cast::<c_void>().cast_mut();
+        let cb = Box::into_raw(Box::new(CallbackBox { logger, fw_loader }));
+        let cb_ptr = cb.cast::<c_void>();
         let raw = unsafe {
             udrv_net_open_with_fw(
                 boot_services_ptr(),
@@ -566,23 +573,23 @@ impl DdeNetDevice {
             )
         };
         if raw.is_null() {
+            unsafe { drop(Box::from_raw(cb)) };
             return Err("udrv_net_open failed");
         }
-        Ok(Self { raw, _cb: cb })
+        Ok(Self { raw, cb })
     }
 
     /// Open a firmware-provided native UEFI `EFI_SIMPLE_NETWORK_PROTOCOL` adapter
     /// (e.g. OVMF `VirtioNetDxe` or a built-in vendor PXE/UNDI driver) via `host-c/`.
     pub fn open_native_snp(index: usize) -> Result<Self, &'static str> {
-        let cb = Box::new(CallbackBox {
-            logger: None,
-            fw_loader: None,
-        });
         let raw = unsafe { udrv_net_open_snp(boot_services_ptr(), image_handle_ptr(), index) };
         if raw.is_null() {
             return Err("udrv_net_open_snp failed");
         }
-        Ok(Self { raw, _cb: cb })
+        Ok(Self {
+            raw,
+            cb: ptr::null_mut(),
+        })
     }
 
     pub fn mac(&self) -> [u8; 6] {
@@ -634,7 +641,7 @@ impl DdeNetDevice {
     }
 
     pub fn wifi_scan(&mut self) -> Result<Vec<DdeWifiBss>, &'static str> {
-        let mut buf = [DdeWifiBss::default(); 16];
+        let mut buf = [DdeWifiBss::default(); MAX_SCAN_BSS];
         let n = unsafe { udrv_net_wifi_scan(self.raw, buf.as_mut_ptr(), buf.len()) };
         if n < 0 {
             return Err("wifi_scan failed");
@@ -679,6 +686,10 @@ impl DdeNetDevice {
             unsafe { udrv_net_close(self.raw) };
             self.raw = ptr::null_mut();
         }
+        if !self.cb.is_null() {
+            unsafe { drop(Box::from_raw(self.cb)) };
+            self.cb = ptr::null_mut();
+        }
     }
 }
 
@@ -713,7 +724,7 @@ pub fn discover_block_devices() -> Vec<BlockDeviceInfo> {
 /// Mounted read-only Linux filesystem `.udrv` instance.
 pub struct DdeFs {
     raw: *mut UdrvFs,
-    _cb: Option<Box<CallbackBox>>,
+    cb: *mut CallbackBox,
 }
 
 impl DdeFs {
@@ -722,11 +733,11 @@ impl DdeFs {
         dev: &BlockDeviceInfo,
         logger: Option<LogFn>,
     ) -> Result<Self, &'static str> {
-        let cb = Box::new(CallbackBox {
+        let cb = Box::into_raw(Box::new(CallbackBox {
             logger,
             fw_loader: None,
-        });
-        let cb_ptr = (&*cb as *const CallbackBox).cast_mut().cast::<c_void>();
+        }));
+        let cb_ptr = cb.cast::<c_void>();
         let raw = unsafe {
             udrv_fs_open(
                 boot_services_ptr(),
@@ -739,9 +750,10 @@ impl DdeFs {
             )
         };
         if raw.is_null() {
+            unsafe { drop(Box::from_raw(cb)) };
             return Err("failed to mount Linux filesystem driver on block device");
         }
-        Ok(Self { raw, _cb: Some(cb) })
+        Ok(Self { raw, cb })
     }
 
     pub fn open_auto(
@@ -750,11 +762,11 @@ impl DdeFs {
         logger: Option<LogFn>,
     ) -> Result<(Self, usize), &'static str> {
         let raw_devs: Vec<RawUdrvBlockDev> = devs.iter().map(|d| d.raw).collect();
-        let cb = Box::new(CallbackBox {
+        let cb = Box::into_raw(Box::new(CallbackBox {
             logger,
             fw_loader: None,
-        });
-        let cb_ptr = (&*cb as *const CallbackBox).cast_mut().cast::<c_void>();
+        }));
+        let cb_ptr = cb.cast::<c_void>();
         let mut matched: usize = 0;
         let raw = unsafe {
             udrv_fs_open_auto(
@@ -770,9 +782,10 @@ impl DdeFs {
             )
         };
         if raw.is_null() {
+            unsafe { drop(Box::from_raw(cb)) };
             return Err("no matching block device mounted by Linux filesystem driver");
         }
-        Ok((Self { raw, _cb: Some(cb) }, matched))
+        Ok((Self { raw, cb }, matched))
     }
 
     pub fn fs_name(&self) -> &str {
@@ -809,8 +822,13 @@ impl DdeFs {
     }
 
     pub fn readdir(&mut self, path: &str, max_entries: usize, offset: usize) -> Result<Vec<DdeFsDirent>, i32> {
+        if max_entries == 0 {
+            return Ok(Vec::new());
+        }
         let cpath = Self::path_cstr(path)?;
-        let mut entries = alloc::vec![DdeFsDirent::default(); max_entries.max(1)];
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(max_entries).map_err(|_| -12)?;
+        entries.resize(max_entries, DdeFsDirent::default());
         let n = unsafe {
             udrv_fs_readdir(
                 self.raw,
@@ -838,13 +856,19 @@ impl DdeFs {
                 buf.len(),
             )
         };
-        if n < 0 { Err(n as i32) } else { Ok(n as usize) }
+        if n < 0 {
+            Err(n as i32)
+        } else {
+            Ok((n as usize).min(buf.len()))
+        }
     }
 
     pub fn read_to_vec(&mut self, path: &str) -> Result<Vec<u8>, i32> {
         let st = self.stat(path)?;
         let total = usize::try_from(st.size).map_err(|_| -27)?;
-        let mut out = alloc::vec![0u8; total];
+        let mut out = Vec::new();
+        out.try_reserve_exact(total).map_err(|_| -12)?;
+        out.resize(total, 0u8);
         let mut pos = 0usize;
         while pos < total {
             let got = self.read(path, pos as u64, &mut out[pos..])?;
@@ -914,17 +938,27 @@ impl DdeFs {
             return Err(rc);
         }
         self.raw = ptr::null_mut();
+        if !self.cb.is_null() {
+            unsafe { drop(Box::from_raw(self.cb)) };
+            self.cb = ptr::null_mut();
+        }
         Ok(())
+    }
+
+    pub fn try_close(mut self) -> Result<(), (Self, i32)> {
+        match self.close() {
+            Ok(()) => Ok(()),
+            Err(rc) => Err((self, rc)),
+        }
     }
 }
 
 impl Drop for DdeFs {
     fn drop(&mut self) {
         if self.close().is_err() {
-            // Keep callback box alive if UEFI still holds an active SFS handle.
-            if let Some(cb) = self._cb.take() {
-                core::mem::forget(cb);
-            }
+            // Keep both C state and CallbackBox alive if UEFI still holds an active SFS handle.
+            self.raw = ptr::null_mut();
+            self.cb = ptr::null_mut();
         }
     }
 }
