@@ -2,6 +2,7 @@
  * Freestanding lwIP 2.2.1 (NO_SYS=1) netif adapter and DHCP/DNS/ICMP/HTTP helpers.
  */
 #include "udrv_lwip.h"
+#include "sha256.h"
 
 #include "lwip/init.h"
 #include "lwip/netif.h"
@@ -498,4 +499,198 @@ const uint8_t *udrv_lwip_http_find_body(const uint8_t *resp, size_t resp_len, si
     if (hdr_end == 0) return NULL;
     if (body_len) *body_len = resp_len - hdr_end;
     return resp + hdr_end;
+}
+
+/* ---- Streaming Full-Duplex TCP RW ---- */
+
+struct stream_ctx {
+    struct tcp_pcb     *pcb;
+    size_t              tx_total;
+    size_t              tx_queued;
+    size_t              tx_acked;
+    udrv_lwip_tx_gen_fn tx_gen;
+    void               *tx_ctx;
+    size_t              rx_expected;
+    size_t              rx_done;
+    struct udrv_sha256  rx_sha;
+    int                 connected;
+    int                 rx_eof;
+    int                 failed;
+};
+
+static void stream_pump_tx(struct stream_ctx *ctx)
+{
+    if (!ctx->pcb || !ctx->connected || ctx->failed) return;
+    uint8_t chunk[1460];
+    while (ctx->tx_queued < ctx->tx_total) {
+        u16_t avail = tcp_sndbuf(ctx->pcb);
+        if (avail == 0 || tcp_sndqueuelen(ctx->pcb) >= TCP_SND_QUEUELEN - 2u) break;
+        size_t rem = ctx->tx_total - ctx->tx_queued;
+        size_t n = rem < sizeof(chunk) ? rem : sizeof(chunk);
+        if (n > (size_t)avail) n = (size_t)avail;
+        if (ctx->tx_gen) {
+            ctx->tx_gen(ctx->tx_queued, chunk, n, ctx->tx_ctx);
+        } else {
+            memset(chunk, 0, n);
+        }
+        err_t wrc = tcp_write(ctx->pcb, chunk, (u16_t)n, TCP_WRITE_FLAG_COPY);
+        if (wrc == ERR_MEM) break;
+        if (wrc != ERR_OK) {
+            ctx->failed = 1;
+            return;
+        }
+        ctx->tx_queued += n;
+    }
+    (void)tcp_output(ctx->pcb);
+}
+
+static err_t stream_connected_cb(void *arg, struct tcp_pcb *tpcb, err_t err)
+{
+    (void)tpcb;
+    struct stream_ctx *ctx = (struct stream_ctx *)arg;
+    if (!ctx) return ERR_OK;
+    if (err != ERR_OK) {
+        ctx->failed = 1;
+        return err;
+    }
+    ctx->connected = 1;
+    stream_pump_tx(ctx);
+    return ERR_OK;
+}
+
+static err_t stream_sent_cb(void *arg, struct tcp_pcb *tpcb, u16_t len)
+{
+    (void)tpcb;
+    struct stream_ctx *ctx = (struct stream_ctx *)arg;
+    if (!ctx) return ERR_OK;
+    ctx->tx_acked += (size_t)len;
+    stream_pump_tx(ctx);
+    return ERR_OK;
+}
+
+static err_t stream_recv_cb(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t err)
+{
+    struct stream_ctx *ctx = (struct stream_ctx *)arg;
+    if (!ctx || err != ERR_OK) {
+        if (p) pbuf_free(p);
+        if (ctx) ctx->failed = 1;
+        return err;
+    }
+    if (!p) {
+        ctx->rx_eof = 1;
+        return ERR_OK;
+    }
+    uint8_t tmp[1536];
+    u16_t tot = p->tot_len;
+    u16_t off = 0;
+    while (off < tot) {
+        u16_t take = ((size_t)(tot - off) > sizeof(tmp)) ? (u16_t)sizeof(tmp) : (u16_t)(tot - off);
+        pbuf_copy_partial(p, tmp, take, off);
+        if (ctx->rx_done < ctx->rx_expected) {
+            size_t rem = ctx->rx_expected - ctx->rx_done;
+            size_t use = (size_t)take < rem ? (size_t)take : rem;
+            udrv_sha256_update(&ctx->rx_sha, tmp, use);
+            ctx->rx_done += use;
+        }
+        off = (u16_t)(off + take);
+    }
+    tcp_recved(tpcb, tot);
+    pbuf_free(p);
+    return ERR_OK;
+}
+
+static void stream_err_cb(void *arg, err_t err)
+{
+    (void)err;
+    struct stream_ctx *ctx = (struct stream_ctx *)arg;
+    if (!ctx) return;
+    ctx->pcb = NULL;
+    if (ctx->tx_acked < ctx->tx_total || ctx->rx_done < ctx->rx_expected) {
+        ctx->failed = 1;
+    }
+}
+
+int udrv_lwip_tcp_stream_rw(struct udrv_lwip *st,
+                            uint32_t dst_ip_host, uint16_t dst_port,
+                            size_t tx_len, udrv_lwip_tx_gen_fn tx_gen, void *tx_ctx,
+                            size_t rx_expected,
+                            char out_rx_sha256_hex[65],
+                            size_t *out_tx_done, size_t *out_rx_done,
+                            uint64_t timeout_ms)
+{
+    if (!st) return -1;
+    struct tcp_pcb *pcb = tcp_new_ip_type(IPADDR_TYPE_V4);
+    if (!pcb) return -2;
+
+    struct stream_ctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.pcb = pcb;
+    ctx.tx_total = tx_len;
+    ctx.tx_gen = tx_gen;
+    ctx.tx_ctx = tx_ctx;
+    ctx.rx_expected = rx_expected;
+    udrv_sha256_init(&ctx.rx_sha);
+
+    tcp_arg(pcb, &ctx);
+    tcp_err(pcb, stream_err_cb);
+    tcp_recv(pcb, stream_recv_cb);
+    tcp_sent(pcb, stream_sent_cb);
+
+    ip_addr_t dst;
+    u32_to_ip_addr(dst_ip_host, &dst);
+    if (tcp_connect(pcb, &dst, dst_port, stream_connected_cb) != ERR_OK) {
+        tcp_arg(pcb, NULL);
+        tcp_abort(pcb);
+        return -3;
+    }
+
+    uint64_t deadline = udrv_net_now_ms(st->dev) + timeout_ms;
+    while (udrv_net_now_ms(st->dev) < deadline && !ctx.failed) {
+        if (ctx.connected && ctx.tx_queued < ctx.tx_total) {
+            stream_pump_tx(&ctx);
+        }
+        if (ctx.tx_acked >= ctx.tx_total && ctx.rx_done >= ctx.rx_expected) {
+            break;
+        }
+        if (ctx.rx_eof && ctx.rx_done < ctx.rx_expected) {
+            ctx.failed = 1;
+            break;
+        }
+        if (udrv_lwip_poll(st) == 0) {
+            st->bs->Stall(100);
+        }
+    }
+
+    int ok = (!ctx.failed && ctx.tx_acked >= ctx.tx_total && ctx.rx_done >= ctx.rx_expected);
+    if (ctx.pcb) {
+        struct tcp_pcb *p = ctx.pcb;
+        tcp_arg(p, NULL);
+        tcp_recv(p, NULL);
+        tcp_sent(p, NULL);
+        tcp_err(p, NULL);
+        ctx.pcb = NULL;
+        if (ok) {
+            (void)tcp_close(p);
+            uint64_t flush_end = udrv_net_now_ms(st->dev) + 40ULL;
+            while (udrv_net_now_ms(st->dev) < flush_end) {
+                if (udrv_lwip_poll(st) == 0) st->bs->Stall(100);
+            }
+        } else {
+            tcp_abort(p);
+        }
+    }
+
+    if (out_tx_done) *out_tx_done = ctx.tx_acked;
+    if (out_rx_done) *out_rx_done = ctx.rx_done;
+    if (out_rx_sha256_hex) {
+        static const char hex[] = "0123456789abcdef";
+        uint8_t digest[32];
+        udrv_sha256_final(&ctx.rx_sha, digest);
+        for (size_t i = 0; i < 32u; ++i) {
+            out_rx_sha256_hex[i * 2u]      = hex[digest[i] >> 4];
+            out_rx_sha256_hex[i * 2u + 1u] = hex[digest[i] & 0x0Fu];
+        }
+        out_rx_sha256_hex[64] = '\0';
+    }
+    return ok ? 0 : (ctx.failed ? -4 : -5);
 }

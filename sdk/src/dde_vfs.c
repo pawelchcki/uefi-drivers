@@ -203,7 +203,7 @@ void list_sort(void *priv, struct list_head *head, list_cmp_func_t cmp) {
 
 void *vmap(struct page **pages, unsigned int count, unsigned long flags, unsigned long prot) {
     (void)flags; (void)prot;
-    if (!pages || count == 0) return NULL;
+    if (!pages || count == 0 || (size_t)count > SIZE_MAX / PAGE_SIZE) return NULL;
     u8 *buf = (u8 *)kmalloc((size_t)count * PAGE_SIZE, GFP_KERNEL);
     if (!buf) return NULL;
     for (unsigned int i = 0; i < count; i++) {
@@ -342,6 +342,10 @@ static bool bh_is_cached_slot(const struct buffer_head *bh) {
 int bh_read(struct buffer_head *bh, blk_opf_t op_flags) {
     (void)op_flags;
     if (!bh || !bh->b_data || bh->b_size == 0) return -EINVAL;
+    if ((u64)bh->b_blocknr > (~0ULL / (u64)bh->b_size)) {
+        clear_buffer_uptodate(bh);
+        return -EIO;
+    }
     u64 byte_off = (u64)bh->b_blocknr * (u64)bh->b_size;
     int32_t rc = dde_host_block_read(byte_off, bh->b_data, bh->b_size);
     if (rc != 0) {
@@ -1831,7 +1835,7 @@ int64_t dde_vfs_read(const char *path, uint64_t offset, void *buf, size_t len) {
     if (S_ISDIR(inode->i_mode)) { dput(d); return -EISDIR; }
 
     loff_t isize = i_size_read(inode);
-    if ((loff_t)offset >= isize || len == 0) {
+    if (isize <= 0 || offset >= (uint64_t)isize || len == 0) {
         dput(d);
         return 0;
     }

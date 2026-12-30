@@ -138,6 +138,11 @@ if(UEFI_DRIVERS_BUILD_C_EXAMPLES)
             examples/fs_demo.c
             examples/sha256.c
     )
+    add_uefi_efi_app(c_fs_stress_demo c-fs-stress-demo.efi
+        SOURCES
+            examples/fs_stress_demo.c
+            examples/sha256.c
+    )
 endif()
 
 if(UEFI_DRIVERS_BUILD_BENCHMARKS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/bench_l2.c")
@@ -238,6 +243,16 @@ if(UEFI_DRIVERS_BUILD_C_EXAMPLES AND UEFI_DRIVERS_BUILD_LWIP_EXAMPLES)
 
     add_uefi_efi_app(c_wifi_wpa2_demo c-wifi-wpa2-demo.efi
         SOURCES examples/wifi_wpa2_demo.c
+        LIBS udrv_lwip_adapter
+    )
+
+    add_uefi_efi_app(c_net_stress_demo c-net-stress-demo.efi
+        SOURCES examples/net_stress_demo.c
+        LIBS udrv_lwip_adapter
+    )
+
+    add_uefi_efi_app(c_wifi_stress_demo c-wifi-stress-demo.efi
+        SOURCES examples/wifi_stress_demo.c
         LIBS udrv_lwip_adapter
     )
 endif()

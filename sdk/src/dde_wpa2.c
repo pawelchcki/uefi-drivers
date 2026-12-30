@@ -492,6 +492,7 @@ bool dde_ccmp_decrypt(const uint8_t tk[16],
                   ((uint64_t)ccmp[6] << 32) |
                   ((uint64_t)ccmp[7] << 40);
     size_t plain_len = enc_len - 24 - 8 - 8;
+    if (plain_len > 2312) return false;
 
     uint8_t nonce[13], aad[22], dec_mic[8], calc_mic[8];
     ccmp_build_nonce_and_aad(enc_frame, pn, nonce, aad);

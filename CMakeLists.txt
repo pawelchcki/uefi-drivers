@@ -70,6 +70,9 @@ if(UEFI_DRIVERS_BUILD_C_HOST)
     set(C_WIFI_DEMO_EFI "${CMAKE_BINARY_DIR}/host-c/c-wifi-wpa2-demo.efi")
     set(C_LOAD_DEMO_EFI "${CMAKE_BINARY_DIR}/host-c/c-driver-load-demo.efi")
     set(C_FS_DEMO_EFI "${CMAKE_BINARY_DIR}/host-c/c-fs-demo.efi")
+    set(C_FS_STRESS_EFI "${CMAKE_BINARY_DIR}/host-c/c-fs-stress-demo.efi")
+    set(C_NET_STRESS_EFI "${CMAKE_BINARY_DIR}/host-c/c-net-stress-demo.efi")
+    set(C_WIFI_STRESS_EFI "${CMAKE_BINARY_DIR}/host-c/c-wifi-stress-demo.efi")
     set(C_BENCH_EFI "${CMAKE_BINARY_DIR}/host-c/c-bench.efi")
 endif()
 
@@ -228,12 +231,34 @@ if(BUILD_TESTING AND Python3_FOUND AND QEMU_EXECUTABLE AND UEFI_DRIVERS_LINUX_SR
             udrv_add_qemu_test("qemu_c_wifi_wpa2" "qemu;c-lwip;wifi;live"
                 "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/qemu/test_wifi_wpa2.py"
                 "${C_WIFI_DEMO_EFI}" "${UEFI_DRIVERS_UDRV_DIR}/sim80211.udrv")
+            udrv_add_qemu_test("qemu_c_wifi_stress_rw" "qemu;c-lwip;wifi;live;stress"
+                "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/qemu/test_wifi_stress.py"
+                "${C_WIFI_STRESS_EFI}" "${UEFI_DRIVERS_UDRV_DIR}/sim80211.udrv")
+            set_tests_properties(qemu_c_wifi_stress_rw PROPERTIES TIMEOUT 240)
         endif()
         if(_rust_enabled)
             udrv_add_qemu_test("qemu_rust_wifi_wpa2" "qemu;rust-smoltcp;wifi;live"
                 "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/qemu/test_wifi_wpa2.py"
                 "${RUST_WIFI_DEMO_EFI}" "${UEFI_DRIVERS_UDRV_DIR}/sim80211.udrv")
         endif()
+    endif()
+
+    # Live QEMU adversarial Ethernet bidirectional RW + hostile storm stress tests
+    if(_have_c_lwip)
+        foreach(_stress_spec IN ITEMS "virtio_net:virtio-net-pci" "e1000:e1000")
+            string(REPLACE ":" ";" _sparts "${_stress_spec}")
+            list(GET _sparts 0 _sdrv)
+            list(GET _sparts 1 _sdev)
+            udrv_driver_enabled("${_sdrv}" "ethernet" TRUE _sen)
+            if(_sen)
+                udrv_add_qemu_test("qemu_c_eth_stress_rw_${_sdrv}" "qemu;c-lwip;eth;live;stress"
+                    "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/qemu/test_eth_stress.py"
+                    --efi "${C_NET_STRESS_EFI}"
+                    --udrv "${UEFI_DRIVERS_UDRV_DIR}/${_sdrv}.udrv"
+                    --device "${_sdev}")
+                set_tests_properties("qemu_c_eth_stress_rw_${_sdrv}" PROPERTIES TIMEOUT 240)
+            endif()
+        endforeach()
     endif()
 
     # Live QEMU Linux filesystem drivers (udrv_fs_* + EFI_SIMPLE_FILE_SYSTEM_PROTOCOL)
@@ -248,6 +273,10 @@ if(BUILD_TESTING AND Python3_FOUND AND QEMU_EXECUTABLE AND UEFI_DRIVERS_LINUX_SR
             udrv_add_qemu_test("qemu_c_fs_${_drv}" "qemu;c-fs;filesystem;live"
                 "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/qemu/test_fs.py"
                 "${_drv}" "${C_FS_DEMO_EFI}" "${_udrv}")
+            udrv_add_qemu_test("qemu_c_fs_stress_${_drv}" "qemu;c-fs;filesystem;live;stress"
+                "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/qemu/test_fs_stress.py"
+                "${_drv}" "${C_FS_STRESS_EFI}" "${_udrv}")
+            set_tests_properties("qemu_c_fs_stress_${_drv}" PROPERTIES TIMEOUT 240)
         endif()
         if(_rust_enabled)
             udrv_add_qemu_test("qemu_rust_fs_${_drv}" "qemu;rust-fs;filesystem;live"
