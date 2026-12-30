@@ -617,18 +617,20 @@ int32_t dde_mac80211_scan(struct dde_wifi_bss *out_bss, size_t max_bss) {
         sreq.req.wiphy = g_hw->wiphy;
         g_hw_scan_done = false;
         int rc = g_hw->ops->hw_scan(g_hw, &g_vif, &sreq);
-        if (rc == 0) {
-            unsigned long until = dde_jiffies() + 6000;
-            while (!g_hw_scan_done && time_before(dde_jiffies(), until)) {
-                dde_core_poll_once();
-                udelay(500);
-            }
-            if (!g_hw_scan_done && g_hw->ops->cancel_hw_scan) {
-                g_hw->ops->cancel_hw_scan(g_hw, &g_vif);
-            }
+        if (rc != 0) {
+            printk("mac80211: hw_scan failed rc=%d\n", rc);
+            return rc;
         }
-        printk("mac80211: hw_scan rc=%d done=%d bss=%u rx=%llu\n",
-               rc, g_hw_scan_done ? 1 : 0, (unsigned)g_scan_count,
+        unsigned long until = dde_jiffies() + 6000;
+        while (!g_hw_scan_done && time_before(dde_jiffies(), until)) {
+            dde_core_poll_once();
+            udelay(500);
+        }
+        if (!g_hw_scan_done && g_hw->ops->cancel_hw_scan) {
+            g_hw->ops->cancel_hw_scan(g_hw, &g_vif);
+        }
+        printk("mac80211: hw_scan done=%d bss=%u rx=%llu\n",
+               g_hw_scan_done ? 1 : 0, (unsigned)g_scan_count,
                (unsigned long long)g_stat_rx_frames);
     } else {
         for (size_t c = 0; c < ARRAY_SIZE(scan_channels); c++) {
@@ -671,7 +673,10 @@ int32_t dde_mac80211_connect(const uint8_t *ssid, size_t ssid_len,
     if (!g_hw_started || !ssid || ssid_len == 0 || ssid_len > 32) return -EINVAL;
     const u8 required_sec = (pass && pass_len > 0) ? DDE_WIFI_SEC_WPA2 : DDE_WIFI_SEC_OPEN;
     if (required_sec == DDE_WIFI_SEC_WPA2 && (pass_len < 8 || pass_len > 63)) return -EINVAL;
-    if (g_scan_count == 0) (void)dde_mac80211_scan(NULL, 0);
+    if (g_scan_count == 0) {
+        int32_t sret = dde_mac80211_scan(NULL, 0);
+        if (sret < 0) return sret;
+    }
 
     const struct dde_wifi_bss *found = NULL;
     for (size_t i = 0; i < g_scan_count; i++) {
