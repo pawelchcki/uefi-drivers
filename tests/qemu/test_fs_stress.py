@@ -198,10 +198,14 @@ def build_torture_image(fs_type: str, tmp_dir: pathlib.Path, big: bytes, comp: b
 
     if fs_type == "btrfs":
         img.write_bytes(b"\x00" * (160 * 1024 * 1024))
-        subprocess.run(
-            ["mkfs.btrfs", "-q", "-f", "--compress", "zstd", "-r", str(src_dir), "-L", "TORTURE", str(img)],
-            check=True,
+        help_res = subprocess.run(
+            ["mkfs.btrfs", "--help"], capture_output=True, text=True, check=False
         )
+        cmd = ["mkfs.btrfs", "-q", "-f"]
+        if "--compress" in (help_res.stdout + help_res.stderr):
+            cmd += ["--compress", "zstd"]
+        cmd += ["-r", str(src_dir), "-L", "TORTURE", str(img)]
+        subprocess.run(cmd, check=True)
         return img, sparse_bytes, comp, True, True, True
 
     if fs_type == "xfs":
