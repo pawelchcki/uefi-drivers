@@ -9,6 +9,13 @@
 #include "dde_linux_compat.h"
 #include "dde_host.h"
 #include "upstream_hdrs/uapi/linux/magic.h"
+#include <linux/xarray.h>
+#include <linux/radix-tree.h>
+#include <linux/llist.h>
+
+#ifndef TRACE_DEFINE_ENUM
+#define TRACE_DEFINE_ENUM(x)
+#endif
 
 /* Forward declarations */
 struct super_block;
@@ -109,7 +116,6 @@ typedef u32 unicode_t;
 #define __dde_strscpy_pad_sel(_1, _2, _3, NAME, ...) NAME
 #define strscpy_pad(...) __dde_strscpy_pad_sel(__VA_ARGS__, __dde_strscpy_pad_3, __dde_strscpy_pad_2)(__VA_ARGS__)
 typedef u64 blkcnt_t;
-typedef unsigned int xa_mark_t;
 typedef u32 errseq_t;
 #define KUNIT_STATIC_STUB_REDIRECT(fn, ...) do { } while (0)
 #ifndef KERN_CONT
@@ -148,6 +154,7 @@ struct shrink_control {
 struct shrinker {
     unsigned long (*count_objects)(struct shrinker *, struct shrink_control *sc);
     unsigned long (*scan_objects)(struct shrinker *, struct shrink_control *sc);
+    long batch;
     int seeks;
     void *private_data;
 };
@@ -1170,7 +1177,7 @@ static inline struct file *bdev_file_open_by_dev(dev_t dev, unsigned int mode, v
     (void)dev; (void)mode; (void)holder; (void)ops; return ERR_PTR(-EOPNOTSUPP);
 }
 static inline void bdev_fput(struct file *file) { (void)file; }
-static inline struct block_device *file_bdev(struct file *file) { (void)file; return NULL; }
+static inline struct block_device *file_bdev(struct file *file);
 static inline int set_blocksize(struct file *file, int size) { (void)file; (void)size; return 0; }
 static inline unsigned int bdev_dma_alignment(const struct block_device *bdev) { (void)bdev; return 511u; }
 static inline bool bdev_can_atomic_write(const struct block_device *bdev) { (void)bdev; return false; }
@@ -1243,6 +1250,7 @@ struct bio_vec {
     struct page *bv_page;
     unsigned int bv_len;
     unsigned int bv_offset;
+    void *bv_virt;
 };
 
 struct bvec_iter {
@@ -1293,7 +1301,9 @@ struct folio_iter {
 };
 
 static inline void *bvec_virt(const struct bio_vec *bvec) {
-    return (bvec && bvec->bv_page && bvec->bv_page->virt_addr)
+    if (!bvec) return NULL;
+    if (bvec->bv_virt) return (u8 *)bvec->bv_virt + bvec->bv_offset;
+    return (bvec->bv_page && bvec->bv_page->virt_addr)
         ? ((u8 *)bvec->bv_page->virt_addr + bvec->bv_offset) : NULL;
 }
 static inline struct bio_vec *bvec_init_iter_all(struct bvec_iter_all *iter) {
@@ -1344,9 +1354,20 @@ static inline void bio_free_pages(struct bio *bio) {
 }
 struct bio *bio_alloc_clone(struct block_device *bdev, struct bio *bio_src,
                             gfp_t gfp, struct bio_set *bs);
+struct bio *bio_split(struct bio *bio, int sectors, gfp_t gfp, struct bio_set *bs);
 void bio_trim(struct bio *bio, sector_t offset, sector_t size);
-static inline void bio_chain(struct bio *bio, struct bio *parent) {
-    (void)bio; (void)parent;
+void bio_chain(struct bio *bio, struct bio *parent);
+void bio_add_virt_nofail(struct bio *bio, void *vaddr, unsigned int len);
+void bio_add_vmalloc(struct bio *bio, void *vaddr, unsigned int len);
+unsigned int bio_add_vmalloc_chunk(struct bio *bio, void *vaddr, unsigned int len);
+int bdev_rw_virt(struct block_device *bdev, sector_t sector, void *data,
+                 unsigned int len, blk_opf_t opf);
+static inline unsigned int bio_add_max_vecs(void *vaddr, unsigned int len) {
+    (void)vaddr; (void)len;
+    return 1u;
+}
+static inline sector_t bio_end_sector(const struct bio *bio) {
+    return bio ? (bio->bi_iter.bi_sector + bio_sectors(bio)) : 0;
 }
 
 struct bio *bio_alloc_bioset(struct block_device *bdev, unsigned short nr_vecs,
@@ -1601,6 +1622,8 @@ struct file_operations {
     int (*release)(struct inode *, struct file *);
     int (*fsync)(struct file *, loff_t, loff_t, int datasync);
     long (*fallocate)(struct file *, int mode, loff_t offset, loff_t len);
+    int (*fadvise)(struct file *, loff_t, loff_t, int);
+    loff_t (*remap_file_range)(struct file *, loff_t, struct file *, loff_t, loff_t, unsigned int);
     ssize_t (*splice_read)(struct file *, loff_t *, struct pipe_inode_info *, size_t, unsigned int);
     ssize_t (*splice_write)(struct pipe_inode_info *, struct file *, loff_t *, size_t, unsigned int);
 };
@@ -1629,6 +1652,7 @@ struct inode_operations {
     struct posix_acl *(*get_acl)(struct mnt_idmap *, struct dentry *, int);
     int (*set_acl)(struct mnt_idmap *, struct dentry *, struct posix_acl *, int);
     int (*tmpfile)(struct mnt_idmap *, struct inode *, struct file *, umode_t);
+    int (*update_time)(struct inode *, int);
 };
 
 struct super_operations {
@@ -1649,6 +1673,9 @@ struct super_operations {
     int (*remount_fs)(struct super_block *, int *, char *);
     void (*umount_begin)(struct super_block *);
     int (*show_options)(struct seq_file *, struct dentry *);
+    int (*show_stats)(struct seq_file *, struct dentry *);
+    long (*nr_cached_objects)(struct super_block *, struct shrink_control *);
+    long (*free_cached_objects)(struct super_block *, struct shrink_control *);
     void (*shutdown)(struct super_block *);
 };
 
@@ -1723,6 +1750,7 @@ struct inode {
     u64 i_version;
     atomic_t i_count;
     atomic_t i_writecount;
+    atomic_t i_dio_count;
     const struct file_operations *i_fop;
     struct address_space i_data;
     struct list_head i_sb_list;
@@ -1807,6 +1835,9 @@ static inline u64 sb_bdev_nr_blocks(struct super_block *sb) {
 }
 static inline bool sb_is_blkdev_sb(const struct super_block *sb) { (void)sb; return false; }
 static inline struct inode *file_inode(const struct file *f) { return f ? f->f_inode : NULL; }
+static inline struct block_device *file_bdev(struct file *file) {
+    return file ? (struct block_device *)file->private_data : NULL;
+}
 static inline struct dentry *file_dentry(const struct file *f) { return f ? f->f_path.dentry : NULL; }
 static inline loff_t vfs_setpos(struct file *file, loff_t offset, loff_t maxsize) {
     if (offset < 0 || offset > maxsize) return -EINVAL;
@@ -1894,11 +1925,14 @@ struct vm_fault {
     unsigned int flags;
     pgoff_t pgoff;
     struct page *page;
+    struct page *cow_page;
     struct folio *folio;
 };
 struct vm_operations_struct {
     vm_fault_t (*fault)(struct vm_fault *vmf);
+    vm_fault_t (*huge_fault)(struct vm_fault *vmf, unsigned int order);
     vm_fault_t (*page_mkwrite)(struct vm_fault *vmf);
+    vm_fault_t (*pfn_mkwrite)(struct vm_fault *vmf);
     vm_fault_t (*map_pages)(struct vm_fault *vmf, pgoff_t start_pgoff, pgoff_t end_pgoff);
 };
 static inline vm_fault_t vmf_fs_error(int err) { (void)err; return VM_FAULT_SIGBUS; }
@@ -2143,6 +2177,7 @@ struct file_system_type {
     void (*kill_sb)(struct super_block *);
     struct module *owner;
     struct file_system_type *next;
+    struct lock_class_key i_mutex_dir_key;
 };
 
 /* ---- NLS (Unicode UTF-8 <-> UTF-16) ---- */
@@ -2354,6 +2389,7 @@ struct kstat {
     u64 blocks;
     u32 dio_mem_align;
     u32 dio_offset_align;
+    u32 dio_read_offset_align;
     u32 atomic_write_unit_min;
     u32 atomic_write_unit_max;
     u32 atomic_write_segments_max;
@@ -2617,6 +2653,7 @@ struct iomap_ops {
 struct iomap_dio_ops {
     int (*end_io)(struct kiocb *iocb, ssize_t size, int error, unsigned flags);
     void (*submit_io)(const void *iter, struct bio *bio, loff_t file_offset);
+    struct bio_set *bio_set;
 };
 
 int iomap_read_folio(struct folio *folio, const struct iomap_ops *ops);

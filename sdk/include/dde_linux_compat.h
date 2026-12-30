@@ -716,7 +716,7 @@ static inline void atomic64_dec(atomic64_t *v) { v->counter--; }
 static inline s64 atomic64_inc_return(atomic64_t *v) { return ++v->counter; }
 static inline s64 atomic64_add_return(s64 i, atomic64_t *v) { return (v->counter += i); }
 
-typedef struct { int locked; } spinlock_t;
+typedef struct spinlock { int locked; } spinlock_t;
 typedef spinlock_t raw_spinlock_t;
 #define raw_spin_lock_init(l)  spin_lock_init(l)
 #define raw_spin_lock_irqsave(l, f) spin_lock_irqsave(l, f)
@@ -1906,7 +1906,7 @@ static inline bool queue_delayed_work(struct workqueue_struct *wq, struct delaye
     (void)wq; return schedule_delayed_work(dwork, delay);
 }
 static inline void flush_workqueue(struct workqueue_struct *wq) { (void)wq; flush_scheduled_work(); }
-static inline void flush_work(struct work_struct *work) { (void)work; flush_scheduled_work(); }
+static inline bool flush_work(struct work_struct *work) { (void)work; flush_scheduled_work(); return false; }
 static inline void flush_delayed_work(struct delayed_work *dwork) { (void)dwork; flush_scheduled_work(); }
 static inline bool mod_delayed_work(struct workqueue_struct *wq, struct delayed_work *dwork, unsigned long delay) {
     (void)wq; cancel_delayed_work(dwork); return schedule_delayed_work(dwork, delay);
@@ -1917,7 +1917,8 @@ static inline bool mod_delayed_work(struct workqueue_struct *wq, struct delayed_
  * -------------------------------------------------------------------------- */
 struct device_node;
 struct bus_type { const char *name; };
-struct kobject { int dummy; };
+struct kset;
+struct kobject { int dummy; struct kset *kset; };
 #define KOBJ_CHANGE 2
 static inline int kobject_uevent_env(struct kobject *kobj, int action, char *envp[]) {
     (void)kobj; (void)action; (void)envp; return 0;
@@ -5002,7 +5003,7 @@ static inline void tasklet_enable(struct tasklet_struct *t)  { if (t) t->enabled
     container_of(callback_tasklet, typeof(*(var)), tasklet_fieldname)
 
 /* Cooperative wait queues & completions (pump IRQ/tasklet/NAPI while waiting!) */
-typedef struct { int dummy; } wait_queue_head_t;
+typedef struct wait_queue_head { int dummy; spinlock_t lock; } wait_queue_head_t;
 #define init_waitqueue_head(wq) do { (wq)->dummy = 0; } while (0)
 #define wake_up(wq)             do { (void)(wq); } while (0)
 #define wake_up_all(wq)         do { (void)(wq); } while (0)

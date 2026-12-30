@@ -1426,6 +1426,68 @@
         "fs/ext4/symlink.c",
         "fs/ext4/xattr.c"
       ]
+    },
+    {
+      "name": "xfs",
+      "category": "filesystem",
+      "is_wifi": false,
+      "is_fs": true,
+      "description": "Linux XFS filesystem driver (read-only)",
+      "pci_ids": "fs:xfs",
+      "license": "GPL-2.0",
+      "include_dirs": [
+        "fs/xfs",
+        "fs/xfs/libxfs"
+      ],
+      "extra_cflags": [
+        "-DDDE_XFS_MODULE",
+        "-DCONFIG_XFS_SUPPORT_V4=1",
+        "-DCONFIG_PRINTK=1",
+        "-Wno-incompatible-pointer-types"
+      ],
+      "stubs": [
+        "src/dde_xfs_glue.c"
+      ],
+      "linux_sources": [
+        "fs/xfs/libxfs/xfs_ag.c",
+        "fs/xfs/libxfs/xfs_alloc.c",
+        "fs/xfs/libxfs/xfs_alloc_btree.c",
+        "fs/xfs/libxfs/xfs_bit.c",
+        "fs/xfs/libxfs/xfs_bmap.c",
+        "fs/xfs/libxfs/xfs_bmap_btree.c",
+        "fs/xfs/libxfs/xfs_btree.c",
+        "fs/xfs/libxfs/xfs_da_btree.c",
+        "fs/xfs/libxfs/xfs_dir2.c",
+        "fs/xfs/libxfs/xfs_dir2_block.c",
+        "fs/xfs/libxfs/xfs_dir2_data.c",
+        "fs/xfs/libxfs/xfs_dir2_leaf.c",
+        "fs/xfs/libxfs/xfs_dir2_node.c",
+        "fs/xfs/libxfs/xfs_dir2_sf.c",
+        "fs/xfs/libxfs/xfs_group.c",
+        "fs/xfs/libxfs/xfs_ialloc.c",
+        "fs/xfs/libxfs/xfs_ialloc_btree.c",
+        "fs/xfs/libxfs/xfs_iext_tree.c",
+        "fs/xfs/libxfs/xfs_inode_buf.c",
+        "fs/xfs/libxfs/xfs_inode_fork.c",
+        "fs/xfs/libxfs/xfs_inode_util.c",
+        "fs/xfs/libxfs/xfs_sb.c",
+        "fs/xfs/libxfs/xfs_symlink_remote.c",
+        "fs/xfs/libxfs/xfs_types.c",
+        "fs/xfs/xfs_bio_io.c",
+        "fs/xfs/xfs_buf.c",
+        "fs/xfs/xfs_dir2_readdir.c",
+        "fs/xfs/xfs_error.c",
+        "fs/xfs/xfs_file.c",
+        "fs/xfs/xfs_globals.c",
+        "fs/xfs/xfs_icache.c",
+        "fs/xfs/xfs_inode.c",
+        "fs/xfs/xfs_iomap.c",
+        "fs/xfs/xfs_iops.c",
+        "fs/xfs/xfs_message.c",
+        "fs/xfs/xfs_mount.c",
+        "fs/xfs/xfs_super.c",
+        "fs/xfs/xfs_symlink.c"
+      ]
     }
   ]
 }
